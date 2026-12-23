@@ -14,6 +14,7 @@ public sealed class SettingsDialog : ContentDialog
     private readonly TextBox _tokenBox;
     private readonly NumberBox _intervalBox;
     private readonly ToggleSwitch _startupSwitch;
+    private readonly ComboBox _closeActionBox;
     private readonly AppSettings _source;
 
     public AppSettings? Result { get; private set; }
@@ -39,7 +40,7 @@ public sealed class SettingsDialog : ContentDialog
             Minimum = 0,
             Maximum = 1440,
             SmallChange = 5,
-            LargeChange = 15,
+            LargeChange = 30,
             Value = current.AutoCheckIntervalMinutes,
             SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
         };
@@ -50,6 +51,18 @@ public sealed class SettingsDialog : ContentDialog
             OnContent = "开",
             OffContent = "关",
             IsOn = current.CheckOnStartup,
+        };
+
+        _closeActionBox = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        _closeActionBox.Items.Add(new ComboBoxItem { Content = "每次关闭时询问", Tag = AppSettings.CloseWindowAsk });
+        _closeActionBox.Items.Add(new ComboBoxItem { Content = "最小化到系统托盘", Tag = AppSettings.CloseWindowMinimizeToTray });
+        _closeActionBox.Items.Add(new ComboBoxItem { Content = "直接退出程序", Tag = AppSettings.CloseWindowExit });
+        var closeAction = AppSettings.NormalizeCloseWindowAction(current.CloseWindowAction);
+        _closeActionBox.SelectedIndex = closeAction switch
+        {
+            AppSettings.CloseWindowMinimizeToTray => 1,
+            AppSettings.CloseWindowExit => 2,
+            _ => 0,
         };
 
         var panel = new StackPanel { Spacing = 12, MinWidth = 420 };
@@ -63,8 +76,17 @@ public sealed class SettingsDialog : ContentDialog
             TextWrapping = TextWrapping.Wrap,
         });
 
-        panel.Children.Add(Labeled(label: "自动检查间隔（分钟，0 = 关闭自动检查）", child: _intervalBox));
+        panel.Children.Add(Labeled(label: "自动检查间隔（分钟，0 = 关闭自动检查；默认 60 即每小时）", child: _intervalBox));
         panel.Children.Add(_startupSwitch);
+
+        panel.Children.Add(Labeled(label: "关闭主窗口（X）时", child: _closeActionBox));
+        panel.Children.Add(new TextBlock
+        {
+            Text = "首次点击关闭按钮时会询问一次「最小化到系统托盘」或「退出程序」，并记住选择；之后可在此处随时修改。",
+            FontSize = 11,
+            Foreground = HintBrush,
+            TextWrapping = TextWrapping.Wrap,
+        });
 
         panel.Children.Add(new TextBlock
         {
@@ -81,7 +103,7 @@ public sealed class SettingsDialog : ContentDialog
 
     private void OnPrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
-        var interval = double.IsNaN(_intervalBox.Value) ? 30 : (int)Math.Round(_intervalBox.Value);
+        var interval = double.IsNaN(_intervalBox.Value) ? 60 : (int)Math.Round(_intervalBox.Value);
         interval = Math.Clamp(interval, 0, 1440);
 
         // 基于原设置克隆，保留 AI 模型配置等本对话框不展示的字段
@@ -89,6 +111,8 @@ public sealed class SettingsDialog : ContentDialog
         result.GitHubToken = _tokenBox.Text.Trim();
         result.AutoCheckIntervalMinutes = interval;
         result.CheckOnStartup = _startupSwitch.IsOn;
+        result.CloseWindowAction = AppSettings.NormalizeCloseWindowAction(
+            (_closeActionBox.SelectedItem as ComboBoxItem)?.Tag as string);
         Result = result;
 
         // 不取消，让对话框正常关闭

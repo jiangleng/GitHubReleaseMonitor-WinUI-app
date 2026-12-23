@@ -86,11 +86,23 @@ public sealed class SettingsStore
     {
         try
         {
-            if (!File.Exists(FilePath)) return new AppSettings();
+            if (!File.Exists(FilePath))
+                return new AppSettings { SettingsVersion = AppSettings.CurrentSettingsVersion };
+
             var json = await File.ReadAllTextAsync(FilePath).ConfigureAwait(false);
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+
+            // v2 迁移：旧版默认自动检查间隔为 30 分钟，升级为每小时（60 分钟）；用户自定义的其他值保留
+            if (settings.SettingsVersion < AppSettings.CurrentSettingsVersion)
+            {
+                if (settings.AutoCheckIntervalMinutes == 30)
+                    settings.AutoCheckIntervalMinutes = 60;
+                settings.SettingsVersion = AppSettings.CurrentSettingsVersion;
+            }
+
             settings.AutoCheckIntervalMinutes = Math.Clamp(settings.AutoCheckIntervalMinutes, 0, 1440);
             settings.GitHubToken ??= "";
+            settings.AcknowledgedUpdates = NormalizeAcknowledgedUpdates(settings.AcknowledgedUpdates);
             settings.AiBaseUrl ??= "https://api.openai.com/v1";
             settings.AiApiKey ??= "";
             settings.AiModel ??= "";
@@ -105,11 +117,25 @@ public sealed class SettingsStore
         }
     }
 
+    private static Dictionary<string, string> NormalizeAcknowledgedUpdates(Dictionary<string, string>? source)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (source is null) return result;
+        foreach (var (repo, tag) in source)
+        {
+            if (string.IsNullOrWhiteSpace(repo) || string.IsNullOrWhiteSpace(tag)) continue;
+            result[repo.Trim().ToLowerInvariant()] = tag.Trim();
+        }
+        return result;
+    }
+
     public async Task SaveAsync(AppSettings settings)
     {
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+            settings.SettingsVersion = AppSettings.CurrentSettingsVersion;
+            settings.AcknowledgedUpdates = NormalizeAcknowledgedUpdates(settings.AcknowledgedUpdates);
             var json = JsonSerializer.Serialize(settings, JsonOptions);
             await File.WriteAllTextAsync(FilePath, json).ConfigureAwait(false);
         }

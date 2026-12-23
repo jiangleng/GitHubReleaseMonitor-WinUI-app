@@ -18,7 +18,8 @@
 | 复制全部下载链接 | 工具栏按钮，复制所有附件链接（每行一个） |
 | 更新说明（Markdown 渲染） | 自研 `MarkdownTextBlock`（标题/段落/粗斜体/行内代码/链接/代码块/引用/列表/分割线/表格） |
 | 立即检查更新 / 检查选中项目 / 添加 / 编辑 / 删除 / 设置 | 工具栏按钮 + 「文件」菜单 + 快捷键（F5 / Ctrl+N / F2 / Delete） |
-| 设置：GitHub Token、自动检查间隔、启动检查 | `SettingsDialog`（Token、间隔分钟、启动开关） |
+| 设置：GitHub Token、自动检查间隔、启动检查、关闭按钮行为 | `SettingsDialog`（Token、间隔分钟、启动开关、「关闭主窗口（X）时」下拉框：每次询问 / 最小化到系统托盘 / 直接退出程序）；默认间隔 60 分钟（约每小时），旧版默认 30 分钟配置自动迁移为 60 分钟且写入 `SettingsVersion = 2` |
+| 应用图标、最小化到托盘、更新提醒（新增） | 生成 `Assets/app.ico` 作为窗口/任务栏/可执行文件/托盘图标；最小化按钮隐藏主窗口到右下角托盘（`TrayIconService`，原生 `Shell_NotifyIconW`，无第三方库），托盘左键/双击恢复、右键菜单「显示主窗口 / 立即检查更新 / 退出」；自动检查发现未确认的新版本时弹出托盘气泡提醒，点击气泡打开确认对话框（「确认 / 稍后提醒」），点击「确认」后按「项目 + 版本」记录到 `AcknowledgedUpdates` 不再提示，点「稍后提醒」或未确认则下次自动检查继续提醒 |
 | 状态栏「发现新版本: FilmCraft v0.21.1, 检查时间: 16:29」 | 底部状态栏 `StatusText` + 检查中 `ProgressRing` |
 | 版本比较判断是否有新版本 | `VersionComparer`：SemVer（v 前缀、预发布标识 `-beta.1`、构建元数据 `+build`、缺省段补齐） |
 | 检查结果本地缓存 | `projects.json`：配置 + ETag + 最近一次 Release 快照（离线也能看上次详情） |
@@ -32,6 +33,7 @@
 - **MVVM**：`CommunityToolkit.Mvvm 8.4.2`（`[ObservableProperty]` 源生成）。
 - **网络**：`HttpClient` + `SocketsHttpHandler`（自动解压、连接池复用），GitHub REST API `2022-11-28`。
 - **持久化**：`System.Text.Json`，写入 `%LocalAppData%\GitHubReleaseMonitor\`（`projects.json`、`settings.json`）。
+- **托盘与通知**：纯 Win32 P/Invoke（`Shell_NotifyIconW` / 隐藏消息窗口 / `SetWindowSubclass` 拦截最小化），不引入第三方托盘库；应用图标 `Assets/app.ico` 同时配置为 `ApplicationIcon` 并复制到输出目录。
 
 ## 项目结构
 
@@ -45,11 +47,12 @@ src/GitHubReleaseMonitor/
 │  ├─ ReleaseModels.cs           # ReleaseAsset（含下载状态）、ReleaseSnapshot、Pre-release 标记
 │  ├─ ProjectConfig.cs           # 监控项目配置（仓库、当前版本、IncludePrerelease、ETag、缓存 Release）
 │  ├─ ScanModels.cs              # 扫描选项、扫描结果与候选项目（ScanCandidate）
-│  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查 / AI 翻译配置
+│  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查 / AI 翻译配置 / 已确认提醒（SettingsVersion=2）
 ├─ Services/
 │  ├─ GitHubService.cs           # GitHub Releases API + 仓库搜索 API、错误映射、owner/repo 解析
 │  ├─ AiTranslationService.cs    # OpenAI 兼容 Chat Completions 翻译：SSE 流式、长文分段并行（最多 3 并发）、连接测试、错误映射
 │  ├─ TranslationCacheStore.cs   # AI 译文本地缓存（项目 + 版本 + 目标语言 + 原文哈希）
+│  ├─ TrayIconService.cs         # Win32 托盘图标与气泡通知（Shell_NotifyIconW、隐藏消息窗口、右键菜单、TaskbarCreated）
 │  ├─ AppLog.cs                  # 本地调试日志（logs\app-yyyyMMdd.log，滚动清理 30 天）
 │  ├─ LocalSoftwareScanner.cs    # 本地软件扫描：注册表/目录/Git/Electron/包信息/README + GitHub 搜索匹配
 │  ├─ AssetDownloader.cs         # Release 附件下载：进度、取消、.part 临时文件原子替换、重定向/错误映射
@@ -106,10 +109,13 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - 支持可选 GitHub Token（`Authorization: Bearer`），配置后 5000 次/小时；401/403 速率限制（解析 `X-RateLimit-Remaining/Reset`）/404 都有中文错误提示（详情页 `InfoBar` + 状态栏）。
 - `includePrerelease=true` 时调用 `/releases?per_page=10` 取第一个非 Draft；否则调用 `/releases/latest`。
 
-### 5. 自动检查
+### 5. 自动检查与更新提醒
 
-- `DispatcherTimer` 每 1 分钟 tick，比较 `Now - _lastAutoCheck >= AutoCheckIntervalMinutes`，间隔为 0 则停表。
-- 设置保存后重启定时器；启动时若 `CheckOnStartup=true` 则执行一次全量检查（期间状态栏显示「正在检查全部项目...」）。
+- `DispatcherTimer` 每 1 分钟 tick，比较 `Now - _lastAutoCheck >= AutoCheckIntervalMinutes`，间隔为 0 则停表；默认 60 分钟（约每小时）。设置保存或启动初始化后重置计时。
+- 启动时若 `CheckOnStartup=true` 则执行一次全量检查（期间状态栏显示「正在检查全部项目...」），完成后同样调用 `NotifyPendingUpdatesAsync()`。
+- **提醒流程**：`GetUnacknowledgedUpdates()` 收集状态为「发现新版本」且 Tag 不在 `AcknowledgedUpdates` 中的项目（`IsUpdateAcknowledged` 按仓库全名忽略大小写 + Tag 忽略大小写判断）；`NotifyPendingUpdatesAsync()` 通过托盘气泡提醒「发现新版本」，并在状态栏显示待确认摘要，日志记录 `更新提醒: 待确认=N, 气泡=...`。
+- **确认后不再提示**：点击托盘气泡（`NIN_BALLOONUSERCLICK`）恢复主窗口并弹出 `ContentDialog`（列出待确认项目，按钮「确认」/「稍后提醒」）。点「确认」对每项调用 `Settings.AcknowledgeUpdate(repo, tag)` 并保存 `settings.json`（将仓库键小写化、只保留最近确认的 Tag），随后检查不再提示这些版本；点「稍后提醒」不写入，下次自动检查继续提醒。检查到比已确认版本更新的 Tag 时因 Tag 不同会重新提醒。
+- 托盘右键菜单「立即检查更新」执行 `CheckAllAndNotifyAsync()`（先检查再提醒）；若对话框被其它对话框占用，确认请求会排队到当前对话框关闭后再弹出。
 
 ### 6. 输入校验
 
@@ -129,11 +135,16 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - 路径：`%LocalAppData%\GitHubReleaseMonitor\projects.json`、`settings.json`（`JsonSerializerOptions`：缩进、大小写不敏感读取、UnsafeRelaxedJsonEscaping）。
 - 写文件先写 `.tmp` 再 `File.Move(overwrite: true)`；`ProjectStore.SaveAsync` 用 `SemaphoreSlim` 串行化。
 - 读取损坏的 `projects.json` 会备份为 `projects.json.broken-{时间戳}` 并视作空列表，不阻塞启动。
-- 设置读取后对间隔做 `0..1440` 分钟钳制。
+- 设置读取后对间隔做 `0..1440` 分钟钳制，并规范化 `AcknowledgedUpdates`；旧版设置（`SettingsVersion < 2`）加载时迁移默认间隔 30→60 并写入版本 2。`CloseWindowAction`（默认 `Ask`，可选 `MinimizeToTray` / `Exit`）保存关闭主窗口行为，非法值按 `Ask` 处理。
 
-### 9. 窗口
+### 9. 窗口、图标与系统托盘
 
 - 启动时按 DPI 缩放把窗口设为 1200×800 逻辑像素，并钳制在当前显示器工作区的 94% 内、居中（防止小屏/高缩放时超出屏幕）。
+- 图标：`Assets/app.ico`（蓝青圆角底 + 白色下载箭头/托盘 + 琥珀色通知点，含 16/20/24/32/40/48/64/128/256 多帧）同时作为 `.csproj` 的 `ApplicationIcon`、`Assets` 输出内容、`AppWindow.SetIcon` 窗口图标与托盘 `LoadImageW` 图标。
+- **最小化到托盘**：通过 `SetWindowSubclass` 拦截 `WM_SYSCOMMAND / SC_MINIMIZE` 与 `WM_SIZE / SIZE_MINIMIZED`，`ShowWindow(SW_HIDE)` 隐藏主窗口；任务栏不保留窗口按钮。首次最小化时提示托盘气泡。
+- **托盘交互**：左键单击/双击托盘图标恢复窗口（`ShowWindow(SW_SHOW)` + `AppWindow.Show()` + `SetForegroundWindow`）；右键弹出原生菜单「显示主窗口 / 立即检查更新 / 退出」；退出时释放托盘图标并 `Close()`。
+- **关闭主窗口（标题栏 X / Alt+F4）**：通过 `AppWindow.Closing` 拦截。默认 `CloseWindowAction = Ask` 时首次点击弹出选择对话框「最小化到系统托盘 / 退出程序 / 取消」；选择「最小化到系统托盘」会保存设置并隐藏到托盘，选择「退出程序」会保存设置并退出，点「取消」保持窗口。选择结果写入 `settings.json`，之后不再询问；可在「设置 → 关闭主窗口（X）时」改为「每次关闭时询问 / 最小化到系统托盘 / 直接退出程序」。托盘菜单「退出」始终直接退出，不受该设置影响。
+- 更新通知：托盘气泡标题/正文在 `NotifyPendingUpdatesAsync()` 生成；点击气泡进入确认对话框。若 Windows 通知设置关闭了气泡或处于专注助手，系统可能不显示气泡，但状态栏摘要与下次检查提醒逻辑不受影响。
 - `RootGrid.KeyboardAccelerators` 提供 F5（全部检查）、Ctrl+N（添加）、F2（编辑）、Delete（删除，带确认）。
 - 所有 `ContentDialog` 通过 `ShowDialogAsync` 统一设置 `XamlRoot` 并防重入。
 
@@ -191,13 +202,14 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 4. 检查到新版本时，右侧状态为红色「发现新版本!」（若最新发布为预发布版则显示「发现预发布版本!」并带黄色提示条），并出现按钮「更新当前版本为 vX.Y.Z」：点击并确认后，把监控列表中的当前版本提升为该 Release 的 Tag、自动保存，状态变为绿色「已是最新版本」。此操作只更新版本号记录，不会下载或安装文件（等价于确认你已升级到该版本）；也可用「编辑项目」（F2）手动修改当前版本。
 5. 附件卡片中点击「下载」可一键下载该文件到 `下载\GitHubReleaseMonitor\<owner>_<repo>\<tag>\`，下载中可查看进度或取消，完成后点击「打开位置」在资源管理器中定位；「复制」仍复制附件链接；详情页「打开Release发布页面」在浏览器打开 Release 页面。
 6. 预发布版本：项目默认只监控正式版；在「编辑项目」中打开「包含预发布版本 (Pre-release)」后，检查更新会把预发布版作为最新版提示（列表显示「Pre」徽章）。“扫描本地软件”与“扫描结果”对话框中的同名开关会作为导入项目的默认值。
-7. 「设置」中可填 Token（可选）、自动检查间隔（分钟，0 关闭）、启动时检查开关。
-8. AI 翻译：点击工具栏「AI 模型」（或菜单「AI → AI 模型配置...」），选择服务预设或自定义 Base URL，填入 API Key，点击模型名称旁「获取模型列表」检测接口支持的模型并选择（也可手动填写），再点「测试连接」确认可用后保存。在详情页更新说明标题右侧点击「AI 翻译」，翻译完成后可点「查看原文 / 查看译文」切换；配置未完成时点击翻译会先引导打开配置对话框。
+7. 「设置」中可填 Token（可选）、自动检查间隔（分钟，0 关闭，默认 60 即每小时）、启动时检查开关。
+8. 托盘与提醒：点击窗口最小化按钮将隐藏到右下角托盘，托盘图标左键/双击恢复、右键可「立即检查更新」或「退出」；首次点击窗口关闭按钮（X）会询问「最小化到系统托盘」还是「退出程序」并记住选择，可在「设置 → 关闭主窗口（X）时」中修改为「每次关闭时询问 / 最小化到系统托盘 / 直接退出程序」。自动检查（含启动检查）发现未确认的新版本时弹出右下角气泡，点击气泡打开确认列表，点「确认」后这些版本不再提示（记录到 `settings.json` 的 `AcknowledgedUpdates`），点「稍后提醒」则下次检查继续提示。
+9. AI 翻译：点击工具栏「AI 模型」（或菜单「AI → AI 模型配置...」），选择服务预设或自定义 Base URL，填入 API Key，点击模型名称旁「获取模型列表」检测接口支持的模型并选择（也可手动填写），再点「测试连接」确认可用后保存。在详情页更新说明标题右侧点击「AI 翻译」，翻译完成后可点「查看原文 / 查看译文」切换；配置未完成时点击翻译会先引导打开配置对话框。
 
 ## 已知限制与可扩展方向
 
 - **主题**：自定义静态画刷（状态色、代码块灰底）按浅色主题调校；若需要完整深色模式，可把 `MarkdownTextBlock` 的静态画刷与状态色改为 `ThemeResource`/`ThemeDictionaries` 资源。
-- **托盘/通知**：可接 `Microsoft.Windows.AppNotifications` 在发现新版本时弹系统通知；托盘可用 `H.NotifyIcon.WinUI`。
+- **托盘/通知**：当前由原生 `TrayIconService` + 托盘气泡实现；如需更丰富的通知中心历史/操作按钮，可再接 `Microsoft.Windows.AppNotifications`。气泡是否显示及展示时长受 Windows 通知设置/专注助手影响。
 - **系统代理**：`SocketsHttpHandler` 默认使用系统代理；如需 PAC/自定义代理，可在 `GitHubService.CreateDefaultClient` 配置 `Proxy`。
 - **列表拖拽排序 / 分栏宽度拖拽**：可加 `GridSplitter`（CommunityToolkit Labs）与拖拽排序。
 - **私有仓库**：已支持 Token；如需 GitHub Enterprise，可把 API 基地址做成设置项。私有仓库附件的 `browser_download_url` 下载可能因鉴权失败，此时请使用「打开Release发布页面」在浏览器中下载。
@@ -212,3 +224,7 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 - 本轮新增（AI 模型配置与更新说明翻译）：构建通过（0 错误 0 警告）；使用本地 mock 的 OpenAI 兼容端点对 `AiTranslationService` 做了成功翻译、HTTP 错误、连接失败与长文分段验证；对 `FetchModelsAsync` 验证了 `GET /v1/models` 解析（`data[].id` 去重、纯数组 + `id/name`、已带 `/chat/completions` 的 Base URL 归并、401、空列表、连接失败）；启动应用确认进程存活。真实服务商（OpenAI / DeepSeek 等）的翻译效果与「AI 模型」对话框交互需填入实际 Key 后手动冒烟。
 - 说明：界面随后因宿主桌面锁定未能继续截图验证「发现新版本」详情页；其绑定均已由 XAML 编译器（x:Bind 强类型生成 + 空值保护）与数据落盘验证。
 - 本轮新增（AI 翻译流式输出 + 分段并行 + 本地缓存 + 调试日志）：构建通过（0 错误 0 警告）；本地 mock OpenAI 兼容端点验证通过——3 分段并行请求（服务端观测 `max_active=3`，总耗时约 0.9s 明显低于串行下限）、SSE 增量预览与进度回调、分段结果按原顺序拼接、`stream:false`/普通 JSON 回退、单分段 HTTP 500 使整体失败并给出中文错误；翻译缓存验证项目大小写不敏感命中、语言/版本/项目/原文变化均失效、重新加载落盘缓存命中、缓存 JSON 不含 Key；日志验证包含开始/TTFT/分段完成/整体完成且不含 Key。用本机实际配置（magpie 网关 `http://127.0.0.1:3425/v1`）对短更新说明实测：首字 TTFT 约 1.84s、总耗时 2.1s、流式 partial 与最终译文正常；应用启动后写入日志并生成 `logs/app-20261223.log`。教程/UI 的「打开日志目录」菜单与进度文案已由 XAML 编译与启动冒烟验证，交互点击仍需手动确认。固定「翻译时查看其它项目」：UI Automation 实测 Clash Verge 翻译中切换到 Cherry Studio 详情正常显示、状态栏显示「已切换到「Cherry Studio」」、列表项目保留「翻译中」标记与进度圈；切回 Clash Verge 可见「已接收 3139 字符…」实时预览与进度状态；后台完成后状态栏提示「AI 翻译完成: Clash Verge（…耗时 8.6s）」。
+
+- 本轮新增（应用图标 + 最小化到系统托盘 + 每小时检查 + 更新提醒与确认）：构建通过（0 错误 0 警告）。实测：输出目录 `Assets/app.ico` 存在、`ExtractAssociatedIcon` 可读取 exe 图标；启动日志记录托盘图标创建（`hwnd=...`）与最小化钩子安装成功；发送 `WM_SYSCOMMAND/SC_MINIMIZE` 后主窗口隐藏且进程存活、日志「窗口已最小化到系统托盘」；发送托盘回调左键消息后主窗口恢复、日志「从托盘恢复主窗口」；通过托盘菜单「立即检查更新」触发检查后日志「更新提醒: 待确认=7, 气泡=True」；发送气泡点击消息后弹出确认对话框（UI Automation 读取到 7 个待确认项目与「确认 / 稍后提醒」按钮），点击「确认」后日志记录确认项目、`settings.json` 写入 `AcknowledgedUpdates`（SettingsVersion=2）；再次立即检查日志「更新提醒: 没有需要提醒的新版本（无更新或均已确认）」；通过托盘菜单「退出」后进程退出；清空 `AcknowledgedUpdates` 后重启应用，启动检查完成后立即记录待确认=7 的提醒。托盘图标/气泡的实际视觉与真实鼠标点击托盘图标需在桌面目视确认（Windows 通知设置可能影响气泡显示）。
+
+- 本轮新增（关闭按钮 X 首次询问 + 设置可改）：构建通过（0 错误 0 警告）。实测：默认 `Ask` 下发送 `WM_CLOSE` 弹出「关闭主窗口」对话框（UI Automation 确认按钮「最小化到系统托盘 / 退出程序 / 取消」），点击「退出程序」后 `settings.json` 写入 `CloseWindowAction=Exit` 且进程退出；以 `Exit` 重启后发送 `WM_CLOSE` 直接退出并记录日志「关闭主窗口: 按设置退出程序」；以 `MinimizeToTray` 重启后发送 `WM_CLOSE` 隐藏窗口到托盘、进程存活并记录日志；通过 UI Automation 打开「设置」确认下拉框当前选中「最小化到系统托盘」，选择「直接退出程序」并保存后 `settings.json` 变为 `Exit`，再次发送 `WM_CLOSE` 直接退出；测试后已将 `CloseWindowAction` 重置为 `Ask`。

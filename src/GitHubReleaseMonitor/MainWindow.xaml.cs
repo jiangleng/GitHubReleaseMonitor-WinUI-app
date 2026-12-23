@@ -31,15 +31,86 @@ public sealed partial class MainWindow : Window
     private bool _isScanning;
     private DateTimeOffset _lastAutoCheck = DateTimeOffset.MinValue;
 
+    // ── 托盘 / 最小化到托盘 / 更新提醒 ───────────────────────────
+    private readonly TrayIconService _tray;
+    private readonly SubclassProc _subclassDelegate;
+    private bool _subclassInstalled;
+    private bool _isExiting;
+    private bool _trayMinimizeHintShown;
+    private bool _balloonIsUpdateNotice;
+    private bool _pendingConfirmRequested;
+    private bool _showingUpdateConfirmation;
+    private bool _handlingClosePrompt;
+
+    private const uint WmSysCommand = 0x0112;
+    private const long ScMinimize = 0xF020;
+    private const uint WmSize = 0x0005;
+    private const int SizeMinimized = 1;
+    private const int SwHide = 0;
+    private const int SwShow = 5;
+    private const int SwRestore = 9;
+
+    private delegate IntPtr SubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, IntPtr dwRefData);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("comctl32.dll", SetLastError = true)]
+    private static extern bool SetWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass, IntPtr dwRefData);
+
+    [DllImport("comctl32.dll")]
+    private static extern bool RemoveWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass);
+
+    [DllImport("comctl32.dll")]
+    private static extern IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+
     public MainWindow()
     {
         ViewModel = new MainViewModel(_githubService, _projectStore, _settingsStore);
         _scanner = new LocalSoftwareScanner(_githubService);
+        _subclassDelegate = MainWndProc;
         InitializeComponent();
 
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+        TrySetAppIcon(iconPath);
+        _tray = new TrayIconService(iconPath);
+        _tray.ShowRequested += RestoreFromTray;
+        _tray.CheckRequested += OnTrayCheckRequested;
+        _tray.ExitRequested += OnTrayExitRequested;
+        _tray.BalloonClicked += OnTrayBalloonClicked;
+
         _autoCheckTimer.Tick += OnAutoCheckTimerTick;
+        AppWindow.Closing += OnAppWindowClosing;
         RootGrid.Loaded += OnRootLoaded;
-        Closed += (_, _) => CancelAllDownloads();
+        Closed += (_, _) =>
+        {
+            CancelAllDownloads();
+            RemoveMinimizeHook();
+            _tray.Dispose();
+        };
+    }
+
+    private void TrySetAppIcon(string iconPath)
+    {
+        try
+        {
+            if (!File.Exists(iconPath))
+            {
+                AppLog.Warn($"应用图标文件不存在: {iconPath}");
+                return;
+            }
+            AppWindow.SetIcon(iconPath);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"设置窗口图标失败: {ex.Message}");
+        }
     }
 
     // ── 启动 ─────────────────────────────────────────────────────
@@ -50,9 +121,14 @@ public sealed partial class MainWindow : Window
         _isLoaded = true;
 
         ResizeToDefault();
+        InstallMinimizeHook();
 
         await ViewModel.InitializeAsync();
         RestartAutoCheckTimer();
+        AppLog.Info($"自动检查已启动: 间隔={ViewModel.Settings.AutoCheckIntervalMinutes} 分钟, 启动检查={ViewModel.Settings.CheckOnStartup}");
+
+        if (ViewModel.Settings.CheckOnStartup && ViewModel.Projects.Count > 0)
+            await NotifyPendingUpdatesAsync();
     }
 
     private void ResizeToDefault()
@@ -107,7 +183,307 @@ public sealed partial class MainWindow : Window
         if (DateTimeOffset.Now - _lastAutoCheck < TimeSpan.FromMinutes(minutes)) return;
 
         _lastAutoCheck = DateTimeOffset.Now;
+        AppLog.Info($"定时自动检查触发: 项目数={ViewModel.Projects.Count}, 间隔={minutes} 分钟");
+        await CheckAllAndNotifyAsync();
+    }
+
+    // ── 关闭主窗口（X）行为 / 最小化到托盘 / 托盘菜单 / 更新通知 ──
+
+    private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_isExiting) return;
+
+        var action = AppSettings.NormalizeCloseWindowAction(ViewModel.Settings.CloseWindowAction);
+        if (action == AppSettings.CloseWindowExit)
+        {
+            _isExiting = true;
+            AppLog.Info("关闭主窗口: 按设置退出程序");
+            return;
+        }
+
+        if (action == AppSettings.CloseWindowMinimizeToTray)
+        {
+            args.Cancel = true;
+            AppLog.Info("关闭主窗口: 按设置最小化到系统托盘");
+            HideToTray();
+            return;
+        }
+
+        // 首次关闭（或设置为每次询问）：取消本次关闭并弹出选择对话框
+        args.Cancel = true;
+        if (_handlingClosePrompt || _dialogOpen)
+        {
+            AppLog.Info("关闭主窗口请求已忽略: 当前有其他对话框正在显示");
+            return;
+        }
+
+        _handlingClosePrompt = true;
+        try
+        {
+            await PromptCloseActionAsync();
+        }
+        finally
+        {
+            _handlingClosePrompt = false;
+        }
+    }
+
+    private async Task PromptCloseActionAsync()
+    {
+        AppLog.Info("首次关闭主窗口: 询问最小化到托盘还是退出");
+        var dialog = new ContentDialog
+        {
+            Title = "关闭主窗口",
+            Content = new TextBlock
+            {
+                Text = "请选择点击关闭按钮（X）时的行为。本次选择会被记住，之后可在「设置」中修改。",
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 420,
+            },
+            PrimaryButtonText = "最小化到系统托盘",
+            SecondaryButtonText = "退出程序",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+        };
+
+        var result = await ShowDialogAsync(dialog);
+        if (result == ContentDialogResult.Primary)
+        {
+            ViewModel.Settings.CloseWindowAction = AppSettings.CloseWindowMinimizeToTray;
+            await SaveCloseActionAsync();
+            AppLog.Info("关闭主窗口行为已保存: 最小化到系统托盘");
+            HideToTray();
+        }
+        else if (result == ContentDialogResult.Secondary)
+        {
+            ViewModel.Settings.CloseWindowAction = AppSettings.CloseWindowExit;
+            await SaveCloseActionAsync();
+            AppLog.Info("关闭主窗口行为已保存: 退出程序");
+            _isExiting = true;
+            Close();
+        }
+        else
+        {
+            AppLog.Info("关闭主窗口: 用户取消");
+        }
+    }
+
+    private async Task SaveCloseActionAsync()
+    {
+        try
+        {
+            await ViewModel.SaveSettingsAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"保存关闭窗口行为失败: {ex.Message}");
+        }
+    }
+
+    private void InstallMinimizeHook()
+    {
+        if (_subclassInstalled) return;
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd == IntPtr.Zero) return;
+        _subclassInstalled = SetWindowSubclass(hwnd, _subclassDelegate, (UIntPtr)1, IntPtr.Zero);
+        AppLog.Info($"最小化到托盘钩子安装: ok={_subclassInstalled}");
+    }
+
+    private void RemoveMinimizeHook()
+    {
+        if (!_subclassInstalled) return;
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd != IntPtr.Zero)
+            RemoveWindowSubclass(hwnd, _subclassDelegate, (UIntPtr)1);
+        _subclassInstalled = false;
+    }
+
+    private IntPtr MainWndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, IntPtr dwRefData)
+    {
+        if (uMsg == WmSysCommand && ((wParam.ToInt64() & 0xFFF0) == ScMinimize))
+        {
+            HideToTray();
+            return IntPtr.Zero;
+        }
+
+        if (uMsg == WmSize && ((wParam.ToInt64() & 0xFFFF) == SizeMinimized))
+        {
+            HideToTray();
+            return IntPtr.Zero;
+        }
+
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+
+    private void HideToTray()
+    {
+        if (_isExiting) return;
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd == IntPtr.Zero) return;
+
+        ShowWindow(hwnd, SwHide);
+        AppLog.Info("窗口已最小化到系统托盘");
+
+        if (!_trayMinimizeHintShown && _tray.IsAvailable)
+        {
+            _trayMinimizeHintShown = true;
+            _balloonIsUpdateNotice = false;
+            _tray.ShowBalloon("GitHub Release 监控工具", "已最小化到系统托盘，双击托盘图标可恢复窗口。");
+        }
+    }
+
+    private void RestoreFromTray()
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd == IntPtr.Zero) return;
+
+        if (IsIconic(hwnd))
+            ShowWindow(hwnd, SwRestore);
+        ShowWindow(hwnd, SwShow);
+        try { AppWindow.Show(); } catch { /* ignore */ }
+        SetForegroundWindow(hwnd);
+        Activate();
+        AppLog.Info("从托盘恢复主窗口");
+    }
+
+    private void OnTrayExitRequested()
+    {
+        AppLog.Info("通过托盘菜单退出应用");
+        _isExiting = true;
+        Close();
+    }
+
+    private async void OnTrayCheckRequested()
+    {
+        if (ViewModel.IsCheckingAll) return;
+        await CheckAllAndNotifyAsync();
+    }
+
+    private async Task CheckAllAndNotifyAsync()
+    {
         await ViewModel.CheckAllAsync();
+        await NotifyPendingUpdatesAsync();
+    }
+
+    private sealed record UpdateNotice(ProjectItemViewModel Item, string Repo, string Tag);
+
+    private List<UpdateNotice> GetUnacknowledgedUpdates()
+    {
+        var list = new List<UpdateNotice>();
+        foreach (var item in ViewModel.Projects)
+        {
+            if (item.Status != UpdateStatus.UpdateAvailable) continue;
+            var tag = item.LatestRelease?.TagName?.Trim() ?? "";
+            if (tag.Length == 0) continue;
+            var repo = item.Config.RepoFullName;
+            if (ViewModel.Settings.IsUpdateAcknowledged(repo, tag)) continue;
+            list.Add(new UpdateNotice(item, repo, tag));
+        }
+        return list;
+    }
+
+    /// <summary>自动检查/托盘检查后，对未确认的新版本在右下角弹出托盘通知。返回是否成功弹出了通知。</summary>
+    private async Task<bool> NotifyPendingUpdatesAsync()
+    {
+        // 让当前批次的检查结果与保存先完成（此方法只做 UI 展示，无需额外异步，但保留异步签名便于以后扩展）
+        await Task.CompletedTask;
+
+        var pending = GetUnacknowledgedUpdates();
+        if (pending.Count == 0)
+        {
+            AppLog.Info("更新提醒: 没有需要提醒的新版本（无更新或均已确认）");
+            return false;
+        }
+
+        var shownNames = pending.Take(3).Select(p => $"{p.Item.Name} {p.Tag}").ToList();
+        var names = string.Join("、", shownNames);
+        if (pending.Count > shownNames.Count)
+            names += $" 等 {pending.Count} 个";
+        var title = pending.Count == 1 ? "发现新版本" : $"发现 {pending.Count} 个新版本";
+        var message = $"{names}\n点击通知查看并确认后，本版本不再提示。";
+
+        _balloonIsUpdateNotice = true;
+        var ok = _tray.ShowBalloon(title, message);
+        if (!ok)
+        {
+            _balloonIsUpdateNotice = false;
+            AppLog.Warn("更新提醒托盘气泡弹出失败");
+        }
+
+        ViewModel.SetStatus(pending.Count == 1
+            ? $"发现新版本: {pending[0].Item.Name} {pending[0].Tag}（右下角已提醒，点击通知可确认）"
+            : $"发现 {pending.Count} 个新版本（右下角已提醒，点击通知可确认）");
+        AppLog.Info($"更新提醒: 待确认={pending.Count}, 气泡={ok}, 项目={string.Join("; ", pending.Select(p => $"{p.Repo}@{p.Tag}"))}");
+        return ok;
+    }
+
+    private async void OnTrayBalloonClicked()
+    {
+        AppLog.Info($"用户点击托盘通知: 类型={(_balloonIsUpdateNotice ? "更新提醒" : "托盘提示")}");
+        RestoreFromTray();
+        if (!_balloonIsUpdateNotice) return;
+        await TryShowPendingUpdateConfirmationAsync();
+    }
+
+    /// <summary>弹出更新确认对话框；用户点击“确认”后记录已确认的仓库+版本，之后同一版本不再提醒。</summary>
+    private async Task TryShowPendingUpdateConfirmationAsync()
+    {
+        if (_showingUpdateConfirmation || _isExiting) return;
+        if (_dialogOpen)
+        {
+            _pendingConfirmRequested = true;
+            return;
+        }
+
+        var pending = GetUnacknowledgedUpdates();
+        if (pending.Count == 0)
+        {
+            _pendingConfirmRequested = false;
+            return;
+        }
+
+        _pendingConfirmRequested = false;
+        _showingUpdateConfirmation = true;
+        try
+        {
+            var lines = pending.Take(12)
+                .Select(p => $"• {p.Item.Name}: {p.Tag}（当前版本 {p.Item.CurrentVersionDisplay}）")
+                .ToList();
+            if (pending.Count > lines.Count)
+                lines.Add($"… 共 {pending.Count} 个");
+            var content = "以下项目有新版本：\n\n" + string.Join("\n", lines) +
+                          "\n\n点击「确认」后，这些版本的右下角提醒将不再出现；以后发布更新的版本时会再次提醒。";
+
+            var dialog = new ContentDialog
+            {
+                Title = pending.Count == 1 ? "确认新版本提醒" : $"确认 {pending.Count} 个新版本提醒",
+                Content = new TextBlock { Text = content, TextWrapping = TextWrapping.Wrap, MaxWidth = 560 },
+                PrimaryButtonText = "确认",
+                CloseButtonText = "稍后提醒",
+                DefaultButton = ContentDialogButton.Primary,
+            };
+
+            var result = await ShowDialogAsync(dialog);
+            if (result != ContentDialogResult.Primary)
+            {
+                AppLog.Info($"更新提醒未确认（稍后提醒）: 待确认={pending.Count}");
+                ViewModel.SetStatus($"仍有 {pending.Count} 个新版本未确认，下次自动检查时会再次提醒");
+                return;
+            }
+
+            foreach (var p in pending)
+                ViewModel.Settings.AcknowledgeUpdate(p.Repo, p.Tag);
+            await ViewModel.SaveSettingsAsync();
+
+            AppLog.Info($"更新提醒已确认: {string.Join("; ", pending.Select(p => $"{p.Repo}@{p.Tag}"))}");
+            ViewModel.SetStatus(pending.Count == 1
+                ? $"已确认 {pending[0].Item.Name} {pending[0].Tag} 的更新提醒，本版本不再提示"
+                : $"已确认 {pending.Count} 个项目的更新提醒，本版本不再提示");
+        }
+        finally
+        {
+            _showingUpdateConfirmation = false;
+        }
     }
 
     // ── 工具栏 / 菜单处理 ─────────────────────────────────────────
@@ -634,6 +1010,11 @@ public sealed partial class MainWindow : Window
         finally
         {
             _dialogOpen = false;
+            if (_pendingConfirmRequested && !_isExiting && !_showingUpdateConfirmation)
+            {
+                _pendingConfirmRequested = false;
+                DispatcherQueue.TryEnqueue(() => _ = TryShowPendingUpdateConfirmationAsync());
+            }
         }
     }
 }
