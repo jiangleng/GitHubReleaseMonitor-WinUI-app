@@ -25,12 +25,19 @@ public sealed partial class MainViewModel : ObservableObject
 
     public ObservableCollection<ProjectItemViewModel> Projects { get; } = new();
 
+    /// <summary>按搜索词与状态筛选后绑定到左侧列表的项目集合。</summary>
+    public ObservableCollection<ProjectItemViewModel> VisibleProjects { get; } = new();
+
     public AppSettings Settings { get; private set; } = new();
 
     [ObservableProperty] private ProjectItemViewModel? _selectedProject;
     [ObservableProperty] private bool _isCheckingAll;
     [ObservableProperty] private string _statusText = "就绪";
     [ObservableProperty] private string _summaryText = "0 个项目";
+    [ObservableProperty] private string _searchText = "";
+
+    /// <summary>0=全部，1=有新版本，2=已忽略，3=检查失败，4=已是最新版本。</summary>
+    [ObservableProperty] private int _filterIndex;
 
     public MainViewModel()
         : this(new GitHubService(), new ProjectStore(), new SettingsStore())
@@ -50,6 +57,16 @@ public sealed partial class MainViewModel : ObservableObject
     public bool HasSelection => SelectedProject is not null;
 
     public bool IsEmptyState => SelectedProject is null;
+
+    public bool HasFilter => !string.IsNullOrWhiteSpace(SearchText) || FilterIndex != 0;
+
+    public string EmptyStateTitle => Projects.Count == 0 ? "还没有监控任何项目" : "没有符合条件的项目";
+
+    public string EmptyStateDescription => Projects.Count == 0
+        ? "点击“添加项目”，输入 GitHub 仓库的 owner/repo 即可开始监控其 Release。"
+        : HasFilter
+            ? "当前搜索或筛选没有匹配结果，请调整条件或点击“清除”。"
+            : "请在左侧选择一个项目查看详情。";
 
     // 供 XAML 直接绑定的 Visibility 属性（Window 根 x:Bind 无法使用 Converter 查找根）
     public Visibility HasSelectionVisibility => HasSelection ? Visibility.Visible : Visibility.Collapsed;
@@ -76,7 +93,8 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var config in configs)
             Projects.Add(new ProjectItemViewModel(config));
 
-        SelectedProject = Projects.FirstOrDefault();
+        RefreshVisibleProjects();
+        SelectedProject = VisibleProjects.FirstOrDefault();
         RefreshSummary();
         AppLog.Info($"初始化完成: 项目数={Projects.Count}, AI启用={Settings.AiEnabled}, 目标语言={AiTranslationService.ResolveTargetLanguage(Settings)}, 缓存文件={_translationCache.FilePath}");
 
@@ -96,6 +114,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         Settings = settings;
         _localScanner.ApiBaseUrl = settings.GitHubApiBaseUrl;
+        RefreshSummary();
     }
 
     /// <summary>AI 模型是否已启用且配置完整。</summary>
@@ -202,7 +221,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (tag.Length == 0) return;
 
             var target = AiTranslationService.ResolveTargetLanguage(Settings);
-            var original = item.OriginalBodyMarkdown;
+                var original = item.OriginalBodyMarkdown;
             var repo = item.Config.RepoFullName;
             var cached = await _translationCache.TryGetAsync(repo, tag, target, original);
             if (string.IsNullOrWhiteSpace(cached)) return;
@@ -253,6 +272,8 @@ public sealed partial class MainViewModel : ObservableObject
 
     public void RefreshSummary()
     {
+        RefreshVisibleProjects();
+
         if (Projects.Count == 0)
         {
             SummaryText = "0 个项目";
@@ -261,10 +282,100 @@ public sealed partial class MainViewModel : ObservableObject
 
         var updates = Projects.Count(p => p.Status == UpdateStatus.UpdateAvailable);
         var errors = Projects.Count(p => p.Status == UpdateStatus.Error);
+        var pending = Projects.Count(p =>
+        {
+            if (p.Status != UpdateStatus.UpdateAvailable) return false;
+            var tag = p.LatestRelease?.TagName?.Trim() ?? "";
+            return tag.Length > 0 && !Settings.IsUpdateAcknowledged(p.Config.RepoFullName, tag);
+        });
         var text = $"共 {Projects.Count} 个项目";
         if (updates > 0) text += $" · {updates} 个有新版本";
         if (errors > 0) text += $" · {errors} 个项目检查失败";
+        if (pending > 0) text += $" · {pending} 个待确认提醒";
+        if (HasFilter) text += $" · 筛选显示 {VisibleProjects.Count} 个";
         SummaryText = text;
+    }
+
+    /// <summary>按搜索词与状态筛选重建 VisibleProjects，并修正选中项。</summary>
+    public void RefreshVisibleProjects()
+    {
+        var filtered = Projects.Where(MatchesFilter).ToList();
+        VisibleProjects.Clear();
+        foreach (var item in filtered) VisibleProjects.Add(item);
+
+        if (SelectedProject is not null && !VisibleProjects.Contains(SelectedProject))
+            SelectedProject = VisibleProjects.FirstOrDefault();
+        else if (SelectedProject is null && VisibleProjects.Count > 0)
+            SelectedProject = VisibleProjects[0];
+
+        OnPropertyChanged(nameof(HasFilter));
+        OnPropertyChanged(nameof(EmptyStateTitle));
+        OnPropertyChanged(nameof(EmptyStateDescription));
+    }
+
+    private bool MatchesFilter(ProjectItemViewModel item)
+    {
+        var query = SearchText.Trim();
+        if (query.Length > 0)
+        {
+            var tag = item.LatestRelease?.TagName ?? "";
+            var matched =
+                item.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                item.RepoFullName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                item.CurrentVersion.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                item.LocalDetectedVersion.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                tag.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                item.LocalSourcePath.Contains(query, StringComparison.OrdinalIgnoreCase);
+            if (!matched) return false;
+        }
+
+        return FilterIndex switch
+        {
+            1 => item.Status == UpdateStatus.UpdateAvailable,
+            2 => item.Status == UpdateStatus.Ignored,
+            3 => item.Status == UpdateStatus.Error,
+            4 => item.Status == UpdateStatus.UpToDate,
+            _ => true,
+        };
+    }
+
+    /// <summary>选中指定项目（例如点击托盘更新通知时）；若当前筛选将其隐藏则先清除筛选。</summary>
+    public void SelectProject(ProjectItemViewModel item)
+    {
+        if (!Projects.Contains(item)) return;
+        if (!VisibleProjects.Contains(item))
+        {
+            SearchText = "";
+            FilterIndex = 0;
+        }
+        SelectedProject = item;
+        RefreshSummary();
+    }
+
+    /// <summary>按项目 Id 选中项目（点击托盘更新提醒时使用）。</summary>
+    public void SelectProjectById(Guid projectId)
+    {
+        var item = Projects.FirstOrDefault(p => p.Config.Id == projectId);
+        if (item is not null) SelectProject(item);
+    }
+
+    /// <summary>清空搜索词与状态筛选。</summary>
+    public void ClearFilters()
+    {
+        SearchText = "";
+        FilterIndex = 0;
+    }
+
+    partial void OnSearchTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasFilter));
+        RefreshSummary();
+    }
+
+    partial void OnFilterIndexChanged(int value)
+    {
+        OnPropertyChanged(nameof(HasFilter));
+        RefreshSummary();
     }
 
     // ── 项目增删与持久化 ──────────────────────────────────────────
@@ -273,8 +384,8 @@ public sealed partial class MainViewModel : ObservableObject
     {
         var item = new ProjectItemViewModel(config);
         Projects.Add(item);
-        SelectedProject = item;
         RefreshSummary();
+        SelectProject(item);
         return item;
     }
 
@@ -653,6 +764,8 @@ public sealed partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(IsEmptyState));
         OnPropertyChanged(nameof(HasSelectionVisibility));
         OnPropertyChanged(nameof(IsEmptyStateVisibility));
+        OnPropertyChanged(nameof(EmptyStateTitle));
+        OnPropertyChanged(nameof(EmptyStateDescription));
         OnPropertyChanged(nameof(CanEditSelected));
         OnPropertyChanged(nameof(CanCheckSelected));
 

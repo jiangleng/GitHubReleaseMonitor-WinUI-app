@@ -132,6 +132,17 @@ public sealed partial class ProjectItemViewModel : ObservableObject
 
     public List<ReleaseAsset> Assets => LatestRelease?.Assets ?? EmptyAssets;
 
+    /// <summary>自动匹配当前平台（Windows x64）最合适的下载附件；没有可信候选时为 null。</summary>
+    public ReleaseAsset? RecommendedAsset => AssetRecommender.PickRecommended(Assets);
+
+    public bool HasRecommendedAsset => RecommendedAsset is not null;
+
+    public Visibility RecommendedAssetVisibility => HasRecommendedAsset ? Visibility.Visible : Visibility.Collapsed;
+
+    public string RecommendedAssetDisplay => RecommendedAsset is { } asset
+        ? $"推荐附件（自动匹配 Windows x64）: {asset.Name}"
+        : "";
+
     public string AssetsCountDisplay => LatestRelease is null ? "" : $"共 {LatestRelease.Assets.Count} 个";
 
     public string CurrentVersionDisplay => string.IsNullOrWhiteSpace(CurrentVersion) ? "—" : CurrentVersion;
@@ -436,6 +447,10 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         OnPropertyChanged(nameof(HasNoAssetsVisibility));
         OnPropertyChanged(nameof(Assets));
         OnPropertyChanged(nameof(AssetsCountDisplay));
+        OnPropertyChanged(nameof(RecommendedAsset));
+        OnPropertyChanged(nameof(HasRecommendedAsset));
+        OnPropertyChanged(nameof(RecommendedAssetVisibility));
+        OnPropertyChanged(nameof(RecommendedAssetDisplay));
         OnPropertyChanged(nameof(HeaderTitle));
         OnPropertyChanged(nameof(AuthorDisplay));
         OnPropertyChanged(nameof(PublishedAtDisplay));

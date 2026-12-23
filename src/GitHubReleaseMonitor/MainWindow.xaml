@@ -235,12 +235,40 @@
             <Grid Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
+                <!-- 搜索与筛选 -->
+                <StackPanel Grid.Row="0" Padding="8,8,8,4" Spacing="6">
+                    <TextBox
+                        PlaceholderText="搜索项目 / 仓库 / 版本..."
+                        Text="{x:Bind ViewModel.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <Grid ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox
+                            HorizontalAlignment="Stretch"
+                            SelectedIndex="{x:Bind ViewModel.FilterIndex, Mode=TwoWay}">
+                            <ComboBoxItem Content="全部项目" />
+                            <ComboBoxItem Content="有新版本" />
+                            <ComboBoxItem Content="已忽略版本" />
+                            <ComboBoxItem Content="检查失败" />
+                            <ComboBoxItem Content="已是最新版本" />
+                        </ComboBox>
+                        <Button
+                            Grid.Column="1"
+                            Content="清除"
+                            Click="OnClearFiltersClick"
+                            ToolTipService.ToolTip="清空搜索词并恢复显示全部项目" />
+                    </Grid>
+                </StackPanel>
+
                 <!-- 列表表头 -->
-                <Grid Grid.Row="0" Padding="12,10,12,6" ColumnSpacing="8">
+                <Grid Grid.Row="1" Padding="12,6,12,6" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -257,8 +285,8 @@
                 </Grid>
 
                 <ListView
-                    Grid.Row="1"
-                    ItemsSource="{x:Bind ViewModel.Projects}"
+                    Grid.Row="2"
+                    ItemsSource="{x:Bind ViewModel.VisibleProjects}"
                     SelectedItem="{x:Bind ViewModel.SelectedProject, Mode=TwoWay}"
                     SelectionMode="Single"
                     IsItemClickEnabled="False">
@@ -335,7 +363,7 @@
                 </ListView>
 
                 <TextBlock
-                    Grid.Row="2"
+                    Grid.Row="3"
                     Margin="12,8"
                     Text="{x:Bind ViewModel.SummaryText, Mode=OneWay}"
                     FontSize="11"
@@ -353,9 +381,9 @@
                 Spacing="10"
                 Visibility="{x:Bind ViewModel.IsEmptyStateVisibility, Mode=OneWay}">
                 <FontIcon Glyph="&#xE7B8;" FontSize="40" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-                <TextBlock Text="还没有监控任何项目" FontSize="18" HorizontalAlignment="Center" />
+                <TextBlock Text="{x:Bind ViewModel.EmptyStateTitle, Mode=OneWay}" FontSize="18" HorizontalAlignment="Center" />
                 <TextBlock
-                    Text="点击“添加项目”，输入 GitHub 仓库的 owner/repo 即可开始监控其 Release。"
+                    Text="{x:Bind ViewModel.EmptyStateDescription, Mode=OneWay}"
                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     TextWrapping="Wrap"
                     MaxWidth="380"
@@ -509,6 +537,25 @@
                                 Text="{x:Bind ViewModel.SelectedProject.AssetsCountDisplay, Mode=OneWay}"
                                 Style="{StaticResource CaptionStyle}"
                                 VerticalAlignment="Center" />
+                        </StackPanel>
+
+                        <StackPanel
+                            Orientation="Horizontal"
+                            Spacing="10"
+                            Visibility="{x:Bind ViewModel.SelectedProject.RecommendedAssetVisibility, Mode=OneWay}">
+                            <Button
+                                Click="OnDownloadRecommendedAssetClick"
+                                ToolTipService.ToolTip="按当前系统（Windows x64）从 Release 附件中自动匹配并下载最合适的安装包">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE896;" FontSize="13" />
+                                    <TextBlock Text="下载推荐附件" />
+                                </StackPanel>
+                            </Button>
+                            <TextBlock
+                                Text="{x:Bind ViewModel.SelectedProject.RecommendedAssetDisplay, Mode=OneWay}"
+                                Style="{StaticResource CaptionStyle}"
+                                VerticalAlignment="Center"
+                                TextWrapping="Wrap" />
                         </StackPanel>
 
                         <TextBlock

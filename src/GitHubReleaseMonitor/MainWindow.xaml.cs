@@ -38,6 +38,7 @@ public sealed partial class MainWindow : Window
     private bool _isExiting;
     private bool _trayMinimizeHintShown;
     private bool _balloonIsUpdateNotice;
+    private Guid? _notificationTargetProjectId;
     private bool _pendingConfirmRequested;
     private bool _showingUpdateConfirmation;
     private bool _handlingClosePrompt;
@@ -416,6 +417,7 @@ public sealed partial class MainWindow : Window
         var message = $"{names}\n点击通知查看并确认后，本版本不再提示。";
 
         _balloonIsUpdateNotice = true;
+        _notificationTargetProjectId = pending[0].Item.Config.Id;
         var ok = _tray.ShowBalloon(title, message);
         if (!ok)
         {
@@ -435,6 +437,9 @@ public sealed partial class MainWindow : Window
         AppLog.Info($"用户点击托盘通知: 类型={(_balloonIsUpdateNotice ? "更新提醒" : "托盘提示")}");
         RestoreFromTray();
         if (!_balloonIsUpdateNotice) return;
+        _balloonIsUpdateNotice = false;
+        if (_notificationTargetProjectId is { } targetId)
+            ViewModel.SelectProjectById(targetId);
         await TryShowPendingUpdateConfirmationAsync();
     }
 
@@ -910,6 +915,27 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // ── 搜索筛选 / 推荐附件 ─────────────────────────────────────
+
+    private void OnClearFiltersClick(object sender, RoutedEventArgs e)
+    {
+        ViewModel.ClearFilters();
+        ViewModel.SetStatus("已清除搜索与筛选条件");
+    }
+
+    private async void OnDownloadRecommendedAssetClick(object sender, RoutedEventArgs e)
+    {
+        var item = ViewModel.SelectedProject;
+        if (item?.LatestRelease is not { } release) return;
+        var asset = item.RecommendedAsset;
+        if (asset is null)
+        {
+            await ShowMessageAsync("没有推荐附件", "当前 Release 中没有适合 Windows x64 的安装包附件，请在下方附件列表中手动选择。");
+            return;
+        }
+        await StartAssetDownloadAsync(item, release, asset);
+    }
+
     // ── 附件下载 ─────────────────────────────────────────────────
 
     private async void OnDownloadAssetClick(object sender, RoutedEventArgs e)
@@ -917,6 +943,11 @@ public sealed partial class MainWindow : Window
         if (sender is not FrameworkElement { DataContext: ReleaseAsset asset }) return;
         var item = ViewModel.SelectedProject;
         if (item?.LatestRelease is not { } release) return;
+        await StartAssetDownloadAsync(item, release, asset);
+    }
+
+    private async Task StartAssetDownloadAsync(ProjectItemViewModel item, ReleaseSnapshot release, ReleaseAsset asset)
+    {
         if (string.IsNullOrWhiteSpace(asset.BrowserDownloadUrl) || asset.IsDownloading) return;
         if (_downloadCancellations.ContainsKey(asset)) return;
 
