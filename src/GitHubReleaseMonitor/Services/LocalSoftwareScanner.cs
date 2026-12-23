@@ -19,6 +19,9 @@ public sealed class LocalSoftwareScanner
 
     public LocalSoftwareScanner(GitHubService github) => _github = github;
 
+    /// <summary>可选 GitHub API 地址（用于搜索匹配与 Release 校验）。</summary>
+    public string? ApiBaseUrl { get; set; }
+
     private const int MaxSearchQueries = 15;
     private const int MaxPendingCandidates = 80;
     private const int MaxReleaseVerifications = 12;
@@ -521,7 +524,7 @@ public sealed class LocalSoftwareScanner
             total++;
             progress?.Report($"正在通过 GitHub 搜索匹配（{total}/{Math.Min(MaxSearchQueries, ordered.Count)}）：{item.Name} ...");
 
-            var response = await _github.SearchRepositoriesAsync(query, token, 10, ct).ConfigureAwait(false);
+            var response = await _github.SearchRepositoriesAsync(query, token, 10, ct, ApiBaseUrl).ConfigureAwait(false);
             if (response.Error is not null)
             {
                 consecutiveErrors++;
@@ -629,7 +632,7 @@ public sealed class LocalSoftwareScanner
                 var (repo, score, exact, _) = scored[i];
                 releaseBudget[0]--;
                 var latest = await _github
-                    .FetchLatestReleaseAsync(repo.Owner, repo.Repo, includePrerelease: true, etag: null, token, ct)
+                    .FetchLatestReleaseAsync(repo.Owner, repo.Repo, includePrerelease: true, etag: null, token, ct, ApiBaseUrl)
                     .ConfigureAwait(false);
                 if (latest.Error is not null || latest.Release is null) continue;
                 var delta = VersionMatchDelta(latest.Release.TagName, localVersion);

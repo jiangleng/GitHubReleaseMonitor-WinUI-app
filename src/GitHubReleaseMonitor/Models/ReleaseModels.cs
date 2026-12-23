@@ -26,6 +26,10 @@ public sealed class ReleaseAsset : ObservableObject
     [JsonPropertyName("browser_download_url")]
     public string BrowserDownloadUrl { get; set; } = "";
 
+    /// <summary>GitHub API 提供的附件摘要（如 "sha256:..."），旧缓存中可能为空。</summary>
+    [JsonPropertyName("digest")]
+    public string Digest { get; set; } = "";
+
     // ── 运行期下载状态（不序列化） ─────────────────────────────────
 
     private bool _isDownloading;

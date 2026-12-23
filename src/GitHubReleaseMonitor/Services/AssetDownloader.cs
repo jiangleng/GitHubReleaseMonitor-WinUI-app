@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 
 namespace GitHubReleaseMonitor.Services;
@@ -84,6 +85,7 @@ public sealed class AssetDownloader
     }
 
     /// <summary>下载一个附件（覆盖同名旧文件；失败/取消时清理临时文件）。</summary>
+    /// <param name="expectedSha256">可选的预期 SHA-256（支持 "sha256:..." 格式），提供时在下载完成后校验。</param>
     public async Task<DownloadResult> DownloadAsync(
         string url,
         string owner,
@@ -92,7 +94,8 @@ public sealed class AssetDownloader
         string fileName,
         string? token,
         IProgress<DownloadProgress>? progress,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? expectedSha256 = null)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
             (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
@@ -125,6 +128,7 @@ public sealed class AssetDownloader
                 return new DownloadResult { Error = DescribeHttpError(response) };
 
             var total = response.Content.Headers.ContentLength;
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using var source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await using (var file = new FileStream(
                 tempPath, FileMode.Create, FileAccess.Write, FileShare.None,
@@ -139,6 +143,7 @@ public sealed class AssetDownloader
                     while ((read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
                     {
                         await file.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                        hasher.AppendData(buffer, 0, read);
                         received += read;
 
                         var now = Environment.TickCount64;
@@ -155,6 +160,19 @@ public sealed class AssetDownloader
                 {
                     ArrayPool<byte>.Shared.Return(buffer);
                 }
+            }
+
+            var normalizedExpected = NormalizeSha256(expectedSha256);
+            if (normalizedExpected is not null)
+            {
+                var actual = Convert.ToHexString(hasher.GetHashAndReset());
+                if (!string.Equals(actual, normalizedExpected, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDelete(tempPath);
+                    AppLog.Error($"附件 {fileName} SHA-256 校验失败：期望 {normalizedExpected}，实际 {actual}");
+                    return new DownloadResult { Error = "文件 SHA-256 校验失败：下载内容与 GitHub 提供的摘要不一致，已删除临时文件。" };
+                }
+                AppLog.Info($"附件 {fileName} SHA-256 校验通过：{actual}");
             }
 
             File.Move(tempPath, targetPath, overwrite: true);
@@ -185,6 +203,16 @@ public sealed class AssetDownloader
             TryDelete(tempPath);
             return new DownloadResult { Error = $"下载出错：{ex.Message}" };
         }
+    }
+
+    private static string? NormalizeSha256(string? digest)
+    {
+        if (string.IsNullOrWhiteSpace(digest)) return null;
+        var value = digest.Trim();
+        if (value.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            value = value["sha256:".Length..].Trim();
+        if (value.Length != 64 || !value.All(Uri.IsHexDigit)) return null;
+        return value.ToLowerInvariant();
     }
 
     private static void TryDelete(string path)

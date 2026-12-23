@@ -115,67 +115,172 @@ public sealed class GitHubService
 
     private static bool IsValid(string value) => value.Length > 0 && NameRegex.IsMatch(value);
 
+    private const int MaxAttempts = 3;
+
+    private static string BuildUrl(string? apiBaseUrl, string relativePath)
+    {
+        var baseUrl = (apiBaseUrl ?? "").Trim().TrimEnd('/');
+        if (baseUrl.Length == 0 ||
+            !Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            baseUrl = "https://api.github.com";
+        }
+        return $"{baseUrl}/{relativePath}";
+    }
+
+    private static bool IsRetryable(HttpStatusCode status) =>
+        status is HttpStatusCode.RequestTimeout
+            or HttpStatusCode.TooManyRequests
+            or HttpStatusCode.InternalServerError
+            or HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout;
+
+    private static TimeSpan GetRetryDelay(HttpResponseMessage response, int attempt)
+    {
+        if (response.Headers.RetryAfter is { } retryAfter)
+        {
+            var seconds = retryAfter.Delta?.TotalSeconds ?? retryAfter.Date?.Subtract(DateTimeOffset.UtcNow).TotalSeconds;
+            if (seconds is > 0)
+                return TimeSpan.FromMilliseconds(Math.Min(seconds.Value, 5) * 1000);
+        }
+        return TimeSpan.FromMilliseconds(600 * attempt);
+    }
+
+    /// <summary>发送 GitHub 请求；对 429/5xx/超时/网络错误最多重试 3 次（指数退避，尊重 Retry-After）。</summary>
+    private async Task<(HttpResponseMessage? Response, string? Error)> SendWithRetryAsync(
+        Func<HttpRequestMessage> requestFactory,
+        CancellationToken ct,
+        bool search,
+        string description)
+    {
+        string? lastError = null;
+        for (var attempt = 1; attempt <= MaxAttempts; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            HttpRequestMessage? request = null;
+            try
+            {
+                request = requestFactory();
+                var response = await _http
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+                    .ConfigureAwait(false);
+                request.Dispose();
+                request = null;
+
+                if (IsRetryable(response.StatusCode) && attempt < MaxAttempts)
+                {
+                    var delay = GetRetryDelay(response, attempt);
+                    AppLog.Warn($"GitHub {description} 返回 HTTP {(int)response.StatusCode}，{delay.TotalMilliseconds:0}ms 后重试（{attempt}/{MaxAttempts}）");
+                    response.Dispose();
+                    await Task.Delay(delay, ct).ConfigureAwait(false);
+                    continue;
+                }
+                return (response, null);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                lastError = search
+                    ? "GitHub 搜索超时（20 秒），请检查网络连接"
+                    : "请求超时（20 秒），请检查网络连接";
+                AppLog.Warn($"GitHub {description} 超时，重试（{attempt}/{MaxAttempts}）");
+            }
+            catch (HttpRequestException ex)
+            {
+                lastError = search
+                    ? $"GitHub 搜索网络错误：{ex.Message}"
+                    : $"网络错误：{ex.Message}";
+                AppLog.Warn($"GitHub {description} 网络错误，重试（{attempt}/{MaxAttempts}）：{ex.Message}");
+            }
+            finally
+            {
+                request?.Dispose();
+            }
+
+            if (attempt < MaxAttempts)
+            {
+                try { await Task.Delay(TimeSpan.FromMilliseconds(600 * attempt), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { /* 重试间隔被取消，继续下一次 */ }
+            }
+        }
+        return (null, lastError ?? "请求失败");
+    }
+
     /// <summary>获取仓库最新的 Release。</summary>
     /// <param name="includePrerelease">true 时从 /releases 列表中取最新（含 Pre-release）；false 时调用 /releases/latest。</param>
     /// <param name="etag">上次响应的 ETag，作为 If-None-Match 发送，命中 304 时返回 NotModified。</param>
+    /// <param name="apiBaseUrl">GitHub API 地址，默认 https://api.github.com。</param>
     public async Task<ReleaseFetchResult> FetchLatestReleaseAsync(
         string owner,
         string repo,
         bool includePrerelease,
         string? etag,
         string? token,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? apiBaseUrl = null)
     {
         var path = includePrerelease
             ? $"repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/releases?per_page=10"
             : $"repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/releases/latest";
 
-        // 使用绝对地址，保证注入任意 HttpClient（未设置 BaseAddress）时也能正常请求
-        var url = $"https://api.github.com/{path}";
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        if (!string.IsNullOrWhiteSpace(token))
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
-        if (!string.IsNullOrWhiteSpace(etag))
-            request.Headers.TryAddWithoutValidation("If-None-Match", etag);
+        var url = BuildUrl(apiBaseUrl, path);
+        var description = $"获取 {owner}/{repo}";
 
         try
         {
-            using var response = await _http
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
-
-            if (response.StatusCode == HttpStatusCode.NotModified)
-                return new ReleaseFetchResult { NotModified = true, ETag = etag };
-
-            if (!response.IsSuccessStatusCode)
-                return new ReleaseFetchResult { Error = DescribeHttpError(response, owner, repo) };
-
-            await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-
-            ReleaseSnapshot? snapshot;
-            if (includePrerelease)
+            var (response, sendError) = await SendWithRetryAsync(() =>
             {
-                var list = await JsonSerializer.DeserializeAsync<List<GitHubReleaseDto>>(stream, JsonOptions, ct)
-                    .ConfigureAwait(false);
-                var release = list?.FirstOrDefault(r => !r.Draft);
-                if (release is null)
-                    return new ReleaseFetchResult { Error = "该仓库没有可用的 Release" };
-                snapshot = release.ToSnapshot();
+                var request = new HttpRequestMessage(HttpMethod.Get, url);
+                if (!string.IsNullOrWhiteSpace(token))
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
+                if (!string.IsNullOrWhiteSpace(etag))
+                    request.Headers.TryAddWithoutValidation("If-None-Match", etag);
+                return request;
+            }, ct, search: false, description).ConfigureAwait(false);
+
+            if (response is null)
+                return new ReleaseFetchResult { Error = sendError ?? "请求失败" };
+
+            using (response)
+            {
+                if (response.StatusCode == HttpStatusCode.NotModified)
+                    return new ReleaseFetchResult { NotModified = true, ETag = etag };
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    var error = DescribeHttpError(response, owner, repo);
+                    AppLog.Warn($"GitHub 获取 {owner}/{repo} 失败：{error}");
+                    return new ReleaseFetchResult { Error = error };
+                }
+
+                await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+
+                ReleaseSnapshot? snapshot;
+                if (includePrerelease)
+                {
+                    var list = await JsonSerializer.DeserializeAsync<List<GitHubReleaseDto>>(stream, JsonOptions, ct)
+                        .ConfigureAwait(false);
+                    var release = list?.FirstOrDefault(r => !r.Draft);
+                    if (release is null)
+                        return new ReleaseFetchResult { Error = "该仓库没有可用的 Release" };
+                    snapshot = release.ToSnapshot();
+                }
+                else
+                {
+                    var dto = await JsonSerializer.DeserializeAsync<GitHubReleaseDto>(stream, JsonOptions, ct)
+                        .ConfigureAwait(false);
+                    if (dto is null)
+                        return new ReleaseFetchResult { Error = "GitHub 返回了空响应" };
+                    snapshot = dto.ToSnapshot();
+                }
+
+                return new ReleaseFetchResult
+                {
+                    Release = snapshot,
+                    ETag = response.Headers.ETag?.ToString(),
+                };
             }
-            else
-            {
-                var dto = await JsonSerializer.DeserializeAsync<GitHubReleaseDto>(stream, JsonOptions, ct)
-                    .ConfigureAwait(false);
-                if (dto is null)
-                    return new ReleaseFetchResult { Error = "GitHub 返回了空响应" };
-                snapshot = dto.ToSnapshot();
-            }
-
-            return new ReleaseFetchResult
-            {
-                Release = snapshot,
-                ETag = response.Headers.ETag?.ToString(),
-            };
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -196,53 +301,61 @@ public sealed class GitHubService
         string query,
         string? token,
         int limit = 5,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? apiBaseUrl = null)
     {
         if (string.IsNullOrWhiteSpace(query))
             return new RepoSearchResponse { Error = "搜索关键词为空" };
 
-        var url = "https://api.github.com/search/repositories" +
-                  $"?q={Uri.EscapeDataString(query)}&sort=stars&order=desc&per_page={Math.Clamp(limit, 1, 30)}";
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        if (!string.IsNullOrWhiteSpace(token))
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
+        var url = BuildUrl(apiBaseUrl, "search/repositories" +
+                  $"?q={Uri.EscapeDataString(query)}&sort=stars&order=desc&per_page={Math.Clamp(limit, 1, 30)}");
 
         try
         {
-            using var response = await _http
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode)
-                return new RepoSearchResponse { Error = DescribeSearchHttpError(response) };
-
-            await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            var dto = await JsonSerializer.DeserializeAsync<GitHubSearchDto>(stream, JsonOptions, ct)
-                .ConfigureAwait(false);
-            var items = new List<RepoSearchItem>();
-            if (dto?.Items is not null)
+            var (response, sendError) = await SendWithRetryAsync(() =>
             {
-                foreach (var item in dto.Items)
+                var request = new HttpRequestMessage(HttpMethod.Get, url);
+                if (!string.IsNullOrWhiteSpace(token))
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
+                return request;
+            }, ct, search: true, description: $"搜索 {query}").ConfigureAwait(false);
+
+            if (response is null)
+                return new RepoSearchResponse { Error = sendError ?? "GitHub 搜索失败" };
+
+            using (response)
+            {
+                if (!response.IsSuccessStatusCode)
+                    return new RepoSearchResponse { Error = DescribeSearchHttpError(response) };
+
+                await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                var dto = await JsonSerializer.DeserializeAsync<GitHubSearchDto>(stream, JsonOptions, ct)
+                    .ConfigureAwait(false);
+                var items = new List<RepoSearchItem>();
+                if (dto?.Items is not null)
                 {
-                    if (string.IsNullOrWhiteSpace(item.FullName)) continue;
-                    var slash = item.FullName.IndexOf('/');
-                    if (slash <= 0 || slash >= item.FullName.Length - 1) continue;
-                    var owner = item.FullName[..slash];
-                    var repo = item.FullName[(slash + 1)..];
-                    if (!IsValid(owner) || !IsValid(repo)) continue;
-                    items.Add(new RepoSearchItem
+                    foreach (var item in dto.Items)
                     {
-                        Owner = owner,
-                        Repo = repo,
-                        Stargazers = item.StargazersCount,
-                        Fork = item.Fork,
-                        Archived = item.Archived,
-                        PushedAt = item.PushedAt,
-                        Description = item.Description ?? "",
-                    });
+                        if (string.IsNullOrWhiteSpace(item.FullName)) continue;
+                        var slash = item.FullName.IndexOf('/');
+                        if (slash <= 0 || slash >= item.FullName.Length - 1) continue;
+                        var owner = item.FullName[..slash];
+                        var repo = item.FullName[(slash + 1)..];
+                        if (!IsValid(owner) || !IsValid(repo)) continue;
+                        items.Add(new RepoSearchItem
+                        {
+                            Owner = owner,
+                            Repo = repo,
+                            Stargazers = item.StargazersCount,
+                            Fork = item.Fork,
+                            Archived = item.Archived,
+                            PushedAt = item.PushedAt,
+                            Description = item.Description ?? "",
+                        });
+                    }
                 }
+                return new RepoSearchResponse { Items = items };
             }
-            return new RepoSearchResponse { Items = items };
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -340,6 +453,7 @@ public sealed class GitHubService
                     DownloadCount = a.DownloadCount,
                     UpdatedAt = a.UpdatedAt ?? default,
                     BrowserDownloadUrl = a.BrowserDownloadUrl ?? "",
+                    Digest = a.Digest ?? "",
                 })
                 .ToList(),
         };
@@ -372,5 +486,6 @@ public sealed class GitHubService
         [JsonPropertyName("download_count")] public int DownloadCount { get; set; }
         [JsonPropertyName("updated_at")] public DateTimeOffset? UpdatedAt { get; set; }
         [JsonPropertyName("browser_download_url")] public string? BrowserDownloadUrl { get; set; }
+        [JsonPropertyName("digest")] public string? Digest { get; set; }
     }
 }

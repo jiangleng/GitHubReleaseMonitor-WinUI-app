@@ -12,6 +12,7 @@ public enum UpdateStatus
     Unknown,
     UpToDate,
     UpdateAvailable,
+    Ignored,
     AheadOfLatest,
     Error,
 }
@@ -103,9 +104,25 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     /// <summary>没有可展示的附件（尚未获取 Release，或该 Release 没有任何附件）。</summary>
     public bool HasNoAssets => !HasAssets;
 
+    /// <summary>最新 Release 是否被用户标记为忽略。</summary>
+    public bool IsIgnoredVersion =>
+        LatestRelease is { TagName: var ignoreTag } &&
+        !string.IsNullOrWhiteSpace(ignoreTag) &&
+        !string.IsNullOrWhiteSpace(Config.IgnoredVersion) &&
+        string.Equals(ignoreTag.Trim(), Config.IgnoredVersion.Trim(), StringComparison.OrdinalIgnoreCase);
+
     /// <summary>当前有可用更新时，才显示「更新当前版本到最新」按钮。</summary>
     public bool CanUpdateToLatest =>
         Status == UpdateStatus.UpdateAvailable && !string.IsNullOrWhiteSpace(LatestRelease?.TagName);
+
+    /// <summary>最新 Release 存在时，可切换“忽略此版本 / 恢复提醒”。</summary>
+    public bool CanToggleIgnore =>
+        LatestRelease is { TagName: var tag } && !string.IsNullOrWhiteSpace(tag) &&
+        (Status == UpdateStatus.UpdateAvailable || Status == UpdateStatus.Ignored);
+
+    public Visibility CanToggleIgnoreVisibility => CanToggleIgnore ? Visibility.Visible : Visibility.Collapsed;
+
+    public string ToggleIgnoreButtonText => IsIgnoredVersion ? "恢复此版本提醒" : "忽略此版本";
 
     public Visibility CanUpdateToLatestVisibility => CanUpdateToLatest ? Visibility.Visible : Visibility.Collapsed;
 
@@ -291,6 +308,7 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     public string StatusText => Status switch
     {
         UpdateStatus.UpdateAvailable => IsPrerelease ? "发现预发布版本!" : "发现新版本!",
+        UpdateStatus.Ignored => "已忽略此版本",
         UpdateStatus.UpToDate => "已是最新版本",
         UpdateStatus.AheadOfLatest => "当前版本高于最新发布",
         UpdateStatus.Error => "检查失败",
@@ -300,6 +318,7 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     public string StatusGlyph => Status switch
     {
         UpdateStatus.UpdateAvailable => "\uE7BA", // Warning
+        UpdateStatus.Ignored => "\uE738",         // Remove / 忽略
         UpdateStatus.UpToDate => "\uE73E",        // CheckMark
         UpdateStatus.AheadOfLatest => "\uE946",   // Info
         UpdateStatus.Error => "\uE783",           // Error
@@ -309,6 +328,7 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     public Brush StatusBrush => Status switch
     {
         UpdateStatus.UpdateAvailable => RedBrush,
+        UpdateStatus.Ignored => GrayBrush,
         UpdateStatus.UpToDate => GreenBrush,
         UpdateStatus.AheadOfLatest => BlueBrush,
         UpdateStatus.Error => RedBrush,
@@ -331,9 +351,10 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         }
 
         var cmp = VersionComparer.Compare(LatestRelease.TagName, CurrentVersion);
-        Status = cmp > 0 ? UpdateStatus.UpdateAvailable
-               : cmp == 0 ? UpdateStatus.UpToDate
-               : UpdateStatus.AheadOfLatest;
+        if (cmp > 0)
+            Status = IsIgnoredVersion ? UpdateStatus.Ignored : UpdateStatus.UpdateAvailable;
+        else
+            Status = cmp == 0 ? UpdateStatus.UpToDate : UpdateStatus.AheadOfLatest;
     }
 
     /// <summary>
@@ -345,10 +366,39 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         if (LatestRelease is null || string.IsNullOrWhiteSpace(LatestRelease.TagName)) return false;
 
         var tag = LatestRelease.TagName.Trim();
+        Config.IgnoredVersion = null;
         if (string.Equals(CurrentVersion, tag, StringComparison.Ordinal)) return false;
 
         CurrentVersion = tag;
         return true;
+    }
+
+    /// <summary>忽略当前最新版本 / 恢复提醒。返回切换后的状态。</summary>
+    public bool ToggleIgnoredVersion()
+    {
+        if (LatestRelease is null || string.IsNullOrWhiteSpace(LatestRelease.TagName)) return false;
+
+        var tag = LatestRelease.TagName.Trim();
+        if (IsIgnoredVersion)
+            Config.IgnoredVersion = null;
+        else
+            Config.IgnoredVersion = tag;
+        RecalculateStatus();
+        RaiseStatusProperties();
+        return IsIgnoredVersion;
+    }
+
+    /// <summary>清空运行期译文与翻译状态（清空本地缓存后调用）。</summary>
+    public void ResetTranslation()
+    {
+        IsTranslating = false;
+        TranslatedBody = null;
+        PartialTranslation = null;
+        TranslationError = null;
+        ShowTranslation = false;
+        TranslationChunksDone = 0;
+        TranslationChunksTotal = 0;
+        TranslationReceivedChars = 0;
     }
 
     /// <summary>替换配置并重新载入全部显示字段（编辑项目后使用）。</summary>
@@ -405,9 +455,13 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         OnPropertyChanged(nameof(IsPrereleaseVisibility));
         OnPropertyChanged(nameof(StatusGlyph));
         OnPropertyChanged(nameof(StatusBrush));
+        OnPropertyChanged(nameof(IsIgnoredVersion));
         OnPropertyChanged(nameof(CanUpdateToLatest));
         OnPropertyChanged(nameof(CanUpdateToLatestVisibility));
         OnPropertyChanged(nameof(UpdateToLatestButtonText));
+        OnPropertyChanged(nameof(CanToggleIgnore));
+        OnPropertyChanged(nameof(CanToggleIgnoreVisibility));
+        OnPropertyChanged(nameof(ToggleIgnoreButtonText));
     }
 
     // ── 属性变更同步到 Config 与派生属性 ────────────────────────────

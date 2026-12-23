@@ -468,6 +468,17 @@
                         </Button>
 
                         <Button
+                            Click="OnToggleIgnoreVersionClick"
+                            Visibility="{x:Bind ViewModel.SelectedProject.CanToggleIgnoreVisibility, Mode=OneWay}"
+                            IsEnabled="{x:Bind ViewModel.CanCheckSelected, Mode=OneWay}"
+                            ToolTipService.ToolTip="忽略这一版本，不再提示更新与通知；项目发布新版本后会自动恢复提醒">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE738;" FontSize="13" />
+                                <TextBlock Text="{x:Bind ViewModel.SelectedProject.ToggleIgnoreButtonText, Mode=OneWay}" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button
                             Style="{StaticResource AccentButtonStyle}"
                             Click="OnUpdateToLatestClick"
                             Visibility="{x:Bind ViewModel.SelectedProject.CanUpdateToLatestVisibility, Mode=OneWay}"

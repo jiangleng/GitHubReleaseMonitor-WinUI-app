@@ -34,6 +34,9 @@ public sealed class ProjectConfig
     /// <summary>是否把 Pre-release 也纳入“最新版本”。</summary>
     public bool IncludePrerelease { get; set; }
 
+    /// <summary>用户选择忽略的版本 Tag（该版本不再提示更新与提醒；发布新版本后自动恢复提示）。</summary>
+    public string? IgnoredVersion { get; set; }
+
     public DateTimeOffset? LastCheckedAt { get; set; }
 
     /// <summary>上一次请求返回的 ETag，用于 If-None-Match 条件请求节省 API 配额。</summary>
