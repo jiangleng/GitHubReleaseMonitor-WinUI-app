@@ -21,12 +21,18 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly AiTranslationService _translator = new();
     private readonly TranslationCacheStore _translationCache = new();
     private readonly LocalSoftwareScanner _localScanner;
+    private readonly NotificationStore _notificationStore;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
 
     public ObservableCollection<ProjectItemViewModel> Projects { get; } = new();
 
     /// <summary>按搜索词与状态筛选后绑定到左侧列表的项目集合。</summary>
     public ObservableCollection<ProjectItemViewModel> VisibleProjects { get; } = new();
+
+    /// <summary>本机通知历史（最新在前），绑定到通知中心与未读计数。</summary>
+    public ObservableCollection<AppNotification> Notifications { get; } = new();
+
+    [ObservableProperty] private int _unreadNotificationCount;
 
     public AppSettings Settings { get; private set; } = new();
 
@@ -45,12 +51,22 @@ public sealed partial class MainViewModel : ObservableObject
     {
     }
 
-    public MainViewModel(GitHubService github, ProjectStore projectStore, SettingsStore settingsStore)
+    public MainViewModel(GitHubService github, ProjectStore projectStore, SettingsStore settingsStore, NotificationStore? notificationStore = null)
     {
         _github = github;
         _projectStore = projectStore;
         _settingsStore = settingsStore;
+        _notificationStore = notificationStore ?? new NotificationStore();
         _localScanner = new LocalSoftwareScanner(github);
+    }
+
+    public string NotificationButtonText => UnreadNotificationCount > 0 ? $"通知 ({UnreadNotificationCount})" : "通知";
+
+    public bool HasNotifications => Notifications.Count > 0;
+
+    partial void OnUnreadNotificationCountChanged(int value)
+    {
+        OnPropertyChanged(nameof(NotificationButtonText));
     }
 
     // ── 绑定到工具栏 / 空状态显隐的布尔属性 ───────────────────────
@@ -90,6 +106,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         Settings = await _settingsStore.LoadAsync();
         _localScanner.ApiBaseUrl = Settings.GitHubApiBaseUrl;
+        await LoadNotificationsAsync();
 
         var configs = await _projectStore.LoadAsync();
         Projects.Clear();
@@ -423,6 +440,156 @@ public sealed partial class MainViewModel : ObservableObject
 
     public Task SaveSettingsAsync() => _settingsStore.SaveAsync(Settings);
 
+    // ── 通知中心 ──────────────────────────────────────────────────
+
+    private async Task LoadNotificationsAsync()
+    {
+        try
+        {
+            var stored = await _notificationStore.LoadAsync();
+            Notifications.Clear();
+            foreach (var notification in stored)
+                Notifications.Add(notification);
+            RecountNotifications();
+            OnPropertyChanged(nameof(HasNotifications));
+            AppLog.Info($"通知历史已加载: 共 {Notifications.Count} 条, 未读 {UnreadNotificationCount} 条, 文件={_notificationStore.FilePath}");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"加载通知历史失败: {ex.Message}");
+        }
+    }
+
+    private void RecountNotifications()
+    {
+        UnreadNotificationCount = Notifications.Count(n => !n.IsRead);
+    }
+
+    public bool IsNotificationKindEnabled(string kind) => kind switch
+    {
+        NotificationKinds.UpdateAvailable => Settings.NotifyOnNewVersion,
+        NotificationKinds.DownloadCompleted => Settings.NotifyOnDownloadCompleted,
+        NotificationKinds.DownloadFailed => Settings.NotifyOnDownloadFailed,
+        NotificationKinds.CheckFailed => Settings.NotifyOnCheckFailed,
+        _ => true,
+    };
+
+    private async Task SaveNotificationsAsync()
+    {
+        try
+        {
+            await _notificationStore.SaveAsync(Notifications.ToList());
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"保存通知历史失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 写入一条通知历史；若该类型在设置中被关闭，或相同 DedupKey 已存在，则跳过。
+    /// 返回是否新增了通知。
+    /// </summary>
+    public async Task<bool> AddNotificationAsync(string kind, string title, string message, Guid? projectId = null, string? dedupKey = null)
+    {
+        if (!IsNotificationKindEnabled(kind)) return false;
+
+        var key = (dedupKey ?? "").Trim();
+        if (key.Length > 0 && Notifications.Any(n => string.Equals(n.DedupKey, key, StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        var notification = new AppNotification
+        {
+            Kind = kind,
+            Title = title,
+            Message = message,
+            ProjectId = projectId,
+            DedupKey = key,
+            CreatedAt = DateTimeOffset.Now,
+        };
+        Notifications.Insert(0, notification);
+        while (Notifications.Count > 100)
+            Notifications.RemoveAt(Notifications.Count - 1);
+
+        RecountNotifications();
+        OnPropertyChanged(nameof(HasNotifications));
+        await SaveNotificationsAsync();
+        AppLog.Info($"通知已写入: kind={kind}, title={title}, projectId={projectId?.ToString() ?? "-"}, unread={UnreadNotificationCount}");
+        return true;
+    }
+
+    public async Task MarkNotificationReadAsync(AppNotification notification)
+    {
+        if (notification.IsRead) return;
+        notification.IsRead = true;
+        RecountNotifications();
+        await SaveNotificationsAsync();
+        AppLog.Info($"通知已标为已读: {notification.Title}, 未读={UnreadNotificationCount}");
+    }
+
+    /// <summary>用户确认新版本提醒后，把对应“发现新版本”通知一并标为已读。</summary>
+    public async Task MarkUpdateNotificationsReadAsync(IEnumerable<(string Repo, string Tag)> updates)
+    {
+        var keys = updates.Select(u => $"update:{u.Repo}@{u.Tag}").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (keys.Count == 0) return;
+
+        var changed = 0;
+        foreach (var notification in Notifications)
+        {
+            if (notification.IsRead) continue;
+            if (!string.Equals(notification.Kind, NotificationKinds.UpdateAvailable, StringComparison.Ordinal)) continue;
+            if (!keys.Contains(notification.DedupKey)) continue;
+            notification.IsRead = true;
+            changed++;
+        }
+        if (changed == 0) return;
+
+        RecountNotifications();
+        await SaveNotificationsAsync();
+        AppLog.Info($"更新通知已随确认标为已读: 数量={changed}, 未读={UnreadNotificationCount}");
+    }
+
+    public async Task MarkAllNotificationsReadAsync()
+    {
+        var changed = 0;
+        foreach (var notification in Notifications)
+        {
+            if (notification.IsRead) continue;
+            notification.IsRead = true;
+            changed++;
+        }
+        RecountNotifications();
+        if (changed > 0) await SaveNotificationsAsync();
+        StatusText = changed > 0 ? $"已将 {changed} 条通知标为已读" : "没有未读通知";
+        AppLog.Info($"全部通知标为已读: 数量={changed}");
+    }
+
+    public async Task ClearNotificationsAsync()
+    {
+        var count = Notifications.Count;
+        Notifications.Clear();
+        RecountNotifications();
+        OnPropertyChanged(nameof(HasNotifications));
+        await SaveNotificationsAsync();
+        StatusText = count > 0 ? $"已清空 {count} 条通知记录" : "暂无通知记录";
+        AppLog.Info($"通知历史已清空: 数量={count}");
+    }
+
+    private async Task NotifyCheckErrorsAsync(IReadOnlyList<ProjectItemViewModel> items)
+    {
+        if (!Settings.NotifyOnCheckFailed) return;
+        var failed = items.Where(i => i.Status == UpdateStatus.Error && !string.IsNullOrWhiteSpace(i.ErrorMessage)).ToList();
+        if (failed.Count == 0) return;
+
+        var names = string.Join("；", failed.Take(3).Select(i => $"{i.Name}: {i.ErrorMessage}"));
+        if (failed.Count > 3) names += $" 等 {failed.Count} 个项目";
+        var fingerprint = string.Join("||", failed.Select(i => $"{i.RepoFullName}:{i.ErrorMessage}"));
+        var dedupKey = $"checkfail:{DateTimeOffset.Now:yyyyMMdd}:{fingerprint}";
+        var title = failed.Count == 1 ? $"检查失败：{failed[0].Name}" : $"检查失败：{failed.Count} 个项目";
+        var projectId = failed.Count == 1 ? failed[0].Config.Id : (Guid?)null;
+        await AddNotificationAsync(NotificationKinds.CheckFailed, title, names, projectId, dedupKey);
+    }
+
     /// <summary>切换当前选中项目的“忽略此版本 / 恢复提醒”。</summary>
     public async Task ToggleSelectedIgnoredVersionAsync()
     {
@@ -537,6 +704,8 @@ public sealed partial class MainViewModel : ObservableObject
             UpdateStatusForSingle(items[0]);
         else
             UpdateStatusAfterBatch();
+
+        await NotifyCheckErrorsAsync(items);
     }
 
     /// <summary>

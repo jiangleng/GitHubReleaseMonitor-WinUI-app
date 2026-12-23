@@ -5,8 +5,8 @@ namespace GitHubReleaseMonitor.Models;
 /// </summary>
 public sealed class AppSettings
 {
-    /// <summary>当前设置结构版本（v4：新增 AI 术语表；v3：GitHub API 地址、开机启动、AI 并发与自定义提示词）。</summary>
-    public const int CurrentSettingsVersion = 4;
+    /// <summary>当前设置结构版本（v5：下载队列/安装包自动打开与通知分类；v4：AI 术语表；v3：GitHub API 地址、开机启动、AI 并发与自定义提示词）。</summary>
+    public const int CurrentSettingsVersion = 5;
 
     /// <summary>设置结构版本，用于迁移旧默认值。</summary>
     public int SettingsVersion { get; set; }
@@ -89,6 +89,34 @@ public sealed class AppSettings
     /// <summary>AI 术语表（每行“原文=译文”或自由文本），要求模型翻译时严格保持。</summary>
     public string AiGlossary { get; set; } = "";
 
+    // ── 下载与安装包处理 ──────────────────────────────────────────
+
+    /// <summary>检查发现新版本后，自动下载推荐附件（Windows 安装包优先）。</summary>
+    public bool AutoDownloadRecommendedAssets { get; set; }
+
+    /// <summary>安装包（.exe/.msi/.msix）下载完成后自动运行。</summary>
+    public bool AutoOpenInstallerAfterDownload { get; set; }
+
+    /// <summary>同时进行的最大下载数（1–5，默认 2）；其余下载会在队列中等待。</summary>
+    public int MaxConcurrentDownloads { get; set; } = 2;
+
+    // ── 通知中心 ────────────────────────────────────────────────
+
+    /// <summary>是否使用系统托盘气泡提醒发现新版本（关闭后仍会写入通知中心）。</summary>
+    public bool EnableTrayBalloonAlerts { get; set; } = true;
+
+    /// <summary>发现新版本时写入通知中心（同一仓库同一 Tag 只记录一次）。</summary>
+    public bool NotifyOnNewVersion { get; set; } = true;
+
+    /// <summary>附件下载完成时写入通知中心。</summary>
+    public bool NotifyOnDownloadCompleted { get; set; } = true;
+
+    /// <summary>附件下载失败时写入通知中心。</summary>
+    public bool NotifyOnDownloadFailed { get; set; } = true;
+
+    /// <summary>项目检查失败时写入通知中心（同一批错误每天最多记录一次）。</summary>
+    public bool NotifyOnCheckFailed { get; set; }
+
     private static string NormalizeRepoKey(string repo) => (repo ?? "").Trim().ToLowerInvariant();
 
     /// <summary>该项目的最新 Release Tag 是否已被用户确认过提醒。</summary>
@@ -133,5 +161,13 @@ public sealed class AppSettings
         AiMaxConcurrency = AiMaxConcurrency,
         AiCustomPrompt = AiCustomPrompt,
         AiGlossary = AiGlossary,
+        AutoDownloadRecommendedAssets = AutoDownloadRecommendedAssets,
+        AutoOpenInstallerAfterDownload = AutoOpenInstallerAfterDownload,
+        MaxConcurrentDownloads = MaxConcurrentDownloads,
+        EnableTrayBalloonAlerts = EnableTrayBalloonAlerts,
+        NotifyOnNewVersion = NotifyOnNewVersion,
+        NotifyOnDownloadCompleted = NotifyOnDownloadCompleted,
+        NotifyOnDownloadFailed = NotifyOnDownloadFailed,
+        NotifyOnCheckFailed = NotifyOnCheckFailed,
     };
 }

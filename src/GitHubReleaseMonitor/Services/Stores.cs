@@ -117,6 +117,7 @@ public sealed class SettingsStore
             settings.AiMaxConcurrency = Math.Clamp(settings.AiMaxConcurrency <= 0 ? 3 : settings.AiMaxConcurrency, 1, 6);
             settings.AiCustomPrompt ??= "";
             settings.AiGlossary ??= "";
+            settings.MaxConcurrentDownloads = Math.Clamp(settings.MaxConcurrentDownloads <= 0 ? 2 : settings.MaxConcurrentDownloads, 1, 5);
             return settings;
         }
         catch (Exception)
@@ -154,6 +155,7 @@ public sealed class SettingsStore
             settings.AiMaxConcurrency = Math.Clamp(settings.AiMaxConcurrency <= 0 ? 3 : settings.AiMaxConcurrency, 1, 6);
             settings.AiCustomPrompt ??= "";
             settings.AiGlossary ??= "";
+            settings.MaxConcurrentDownloads = Math.Clamp(settings.MaxConcurrentDownloads <= 0 ? 2 : settings.MaxConcurrentDownloads, 1, 5);
             var json = JsonSerializer.Serialize(settings, JsonOptions);
             // 原子写入，避免写入中断导致设置文件损坏
             var temp = FilePath + ".tmp";
