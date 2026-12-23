@@ -24,7 +24,10 @@
 | 版本比较判断是否有新版本 | `VersionComparer`：SemVer（v 前缀、预发布标识 `-beta.1`、构建元数据 `+build`、缺省段补齐） |
 | 检查结果本地缓存 | `projects.json`：配置 + ETag + 最近一次 Release 快照（离线也能看上次详情） |
 | 扫描本地软件并导入监控（新增） | 工具栏「扫描本地软件」/ 文件菜单：扫描已安装程序、常见程序目录与自定义目录，识别 GitHub 仓库与本地版本，核对后批量导入并立即检查更新 |
-| AI 翻译更新说明（新增） | 工具栏「AI 模型」/ 菜单「AI」配置任意 OpenAI 兼容 Chat Completions 接口的 Base URL、API Key、模型与目标语言（含预设与连接测试）；模型名称旁「获取模型列表」调用 `GET {Base URL}/models` 检测可用模型并下拉选择；详情页更新说明区域可一键「AI 翻译」，支持原文/译文切换、长文分段并行翻译、SSE 流式实时预览与分段进度；译文按「项目 + 版本 + 目标语言」缓存到本地 `translation-cache.json`，并在更新说明过长时分段失败给出错误提示 |
+| AI 翻译更新说明（新增） | 工具栏「AI 模型」/ 菜单「AI」配置任意 OpenAI 兼容 Chat Completions 接口的 Base URL、API Key、模型与目标语言（含预设与连接测试）；模型名称旁「获取模型列表」调用 `GET {Base URL}/models` 检测可用模型并下拉选择；可配置并行并发数（1–6）、附加翻译要求与「清空翻译缓存」；详情页更新说明区域可一键「AI 翻译」，支持原文/译文切换、长文分段并行翻译、SSE 流式实时预览与分段进度、单段瞬态错误自动重试；译文按「项目 + 版本 + 目标语言」缓存到本地 `translation-cache.json` |
+| 忽略指定版本（新增） | 详情页「忽略此版本」：不再把该 Release 作为更新/提醒（列表状态灰色「已忽略此版本」），项目发布新 Tag 后自动恢复提示；可随时「恢复此版本提醒」，忽略记录保存在 `ProjectConfig.IgnoredVersion` |
+| GitHub 访问与稳定性（新增） | 设置中可自定义 GitHub API 地址（默认 `https://api.github.com`，支持反向代理/镜像）；检查与搜索遇到 408/429/5xx、超时或网络异常自动重试最多 3 次并遵守 `Retry-After`；附件下载支持 GitHub `digest` SHA-256 校验，不一致时删除临时文件并报错 |
+| 系统集成与发布（新增） | 单实例运行（再次启动时恢复已有窗口）；「登录 Windows 后自动启动」（HKCU Run）与「启动后最小化到系统托盘」；`scripts/release.ps1` 一键发布自包含压缩包及 `.sha256` |
 
 ## 技术栈
 
@@ -174,12 +177,23 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - **接口**：`AiTranslationService` 直接 POST `{BaseUrl}/chat/completions`（Base URL 已以 `/chat/completions` 结尾则不重复拼接），请求体 `{model, messages, temperature: 0.2, stream: true}`，可带 `Authorization: Bearer <Key>`（Ollama 等本地服务可留空）；优先按 SSE 逐块解析 `choices[0].delta.content` 并实时回调（忽略 `reasoning_content` 仅计字符），若服务端忽略 `stream` 返回普通 JSON 则自动回退解析 `choices[0].message.content`，最终去掉外层代码围栏。
 - **检测可用模型**：`AiSettingsDialog` 中模型名称旁「获取模型列表」调用 `AiTranslationService.FetchModelsAsync` → `GET {BaseUrl}/models`（支持 `data[].id`、`models[].id` 与纯字符串数组），去重后以下拉列表展示，选中即填入模型名称；接口未实现 `/models`、返回空列表或鉴权失败时给出中文错误；选择预设后清空旧列表，模型名称仍可手动输入。
 - **翻译流程**：`ProjectItemViewModel` 缓存 `TranslatedBody` / `ShowTranslation`（运行期状态）以及流式预览 `PartialTranslation`、分段进度；详情页「AI 翻译」按钮调用 `MainViewModel.TranslateAsync`：未配置时先弹出配置对话框；`BodyMarkdown` 优先级为「流式预览（翻译中）」>「译文（切换开关打开且已有译文）」>「原文」；重新检查到新的 Release 时自动清空旧译文、流式预览与进度。翻译期间按钮禁用并显示进度圈与 `TranslationProgressText`（如“已完成 1/4 段，已接收 1234 字符”），失败时保留旧译文并在更新说明上方显示错误 `InfoBar`。
-- **流式与并行**：更新说明超过 7000 字符按行切分（每段最长 7000 字符、总长度上限 42000 字符，超限直接拒绝并提示），最多 3 个分段并行请求（SemaphoreSlim 限流）；每段独立 120 秒请求超时与 300 秒流式总超时；`delta` 内容按分段顺序实时拼成预览，约每 250ms 推送一次到 UI；任一分段失败会取消其它未完成分段，抛出首个中文错误（HTTP 状态/服务端错误消息映射、超时、网络错误、空内容等）。
+- **流式与并行**：更新说明超过 7000 字符按行切分（每段最长 7000 字符、总长度上限 42000 字符，超限直接拒绝并提示），并发数由 `AppSettings.AiMaxConcurrency` 控制（1–6，默认 3，受分段数限制）；每段独立 120 秒请求超时与 300 秒流式总超时；`delta` 内容按分段顺序实时拼成预览，约每 250ms 推送一次到 UI；任一分段失败会取消其它未完成分段，抛出首个中文错误。每段遇到超时/网络/5xx/空响应等瞬态错误最多重试 2 次（重试前清空该段半截流式内容，API Key 无效等非瞬态错误不重试）。
+- **自定义提示词与清缓存**：`AiSettingsDialog` 支持填写附加翻译要求（`AiCustomPrompt`，≤2000 字符，附加到系统提示词）和「清空翻译缓存」按钮（清空磁盘缓存并重置各项目运行期译文）。
 - **后台翻译与切换项目**：翻译是每个项目独立的后台任务，翻译进行中可自由切换查看其它项目；左侧列表对该项目同时显示进度圈和「翻译中」标记。切回正在翻译的项目会立即看到流式预览与进度；后台项目不会覆盖当前查看项目的状态栏进度，切换离开时状态栏提示「已切换到…」，后台完成/失败仅在当前查看项目未翻译时提示。
 - **本地缓存**：`TranslationCacheStore` 以「仓库全名(小写) + Release Tag + 目标语言」为键，同时保存原文 SHA-256 校验；缓存文件为 `%LocalAppData%\GitHubReleaseMonitor\translation-cache.json`（最多 500 条，超限淘汰最旧，原子替换写入，损坏时改名 `.broken.<时间>` 忽略）。切换到已缓存项目、检查到新 Release 或点击「AI 翻译」时先查缓存，命中直接显示且不发起网络请求（已有内存译文时点击「重新翻译」跳过缓存）；原文内容或目标语言变化时缓存自动失效。
 - **调试日志**：`AppLog` 写入 `%LocalAppData%\GitHubReleaseMonitor\logs\app-yyyyMMdd.log`，记录应用启动、AI 配置保存（不含 Key）、翻译开始/结束、每分段开始、首字 TTFT、分段完成（tokens、耗时、finish、是否 SSE）、失败与缓存命中/写入等；菜单「帮助 → 打开日志目录」可直接打开；日志严禁写入 API Key。
 - **缓存与显示提示**：`AiTranslationService.ResolveTargetLanguage` 在目标语言为空时默认「简体中文」；译文仅在成功完成后写入缓存，失败不污染缓存。
 - **安全提示**：API Key 以明文保存在 `%LocalAppData%\GitHubReleaseMonitor\settings.json`，请勿在共享机器上保存高权限密钥；请求通过系统代理发出，翻译内容会发送给所配置的 AI 服务商。
+
+### 13. 更新闭环、GitHub 稳定性、系统集成与发布（本轮新增）
+
+- **忽略版本**：`UpdateStatus.Ignored`；`ProjectItemViewModel.ToggleIgnoredVersion` 写入/清除 `Config.IgnoredVersion` 并重算状态；`ApplyLatestVersion` 与新 Release 到达时自动清除忽略记录；右键/详情页按钮文案随状态在「忽略此版本 / 恢复此版本提醒」间切换。忽略的版本在 `UpdateStatus` 汇总中单独计数，不再进入待提醒列表。
+- **GitHub 重试与自定义 API 地址**：`GitHubService.SendWithRetryAsync` 对 408/429/5xx、超时与网络错误最多尝试 3 次，优先使用 `Retry-After`，否则 600ms×尝试次数退避；`AppSettings.GitHubApiBaseUrl` 规范化后用于检查、搜索与本地软件扫描，请求失败/重试写入日志。
+- **下载摘要校验**：`ReleaseAsset.Digest` 来自 API `digest` 字段；`AssetDownloader.DownloadAsync(..., expectedSha256)` 在流式写入 `.part` 时同步计算 SHA-256，完成后不匹配则删除临时文件并返回中文错误；无摘要或非 SHA-256 格式时按原流程下载。
+- **AI 增强**：`AiMaxConcurrency` 可配置（1–6）；`AiCustomPrompt` 追加到系统提示词；单段瞬态错误自动重试 2 次；「清空翻译缓存」会调用 `TranslationCacheStore.ClearAsync` 并重置各项目 `ResetTranslation()`；配置保存日志记录并发数与提示词长度（不记录 Key/提示词正文）。
+- **单实例**：`App.OnLaunched` 使用 `Local\GitHubReleaseMonitor_SingleInstance_Mutex`；检测到已有实例时通过命名事件 `Local\GitHubReleaseMonitor_SingleInstance_Activate` 通知已有窗口调用 `MainWindow.ActivateFromSecondInstance()` → `RestoreFromTray()`，新实例退出。
+- **开机自启与启动最小化**：`StartupManager.TryApply(bool enable, out string? error)` 写入/删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `GitHubReleaseMonitor` 值（命令为 `"<exe>" --startup`）；保存设置时同步写入并记录/提示失败；`AppSettings.StartMinimizedToTray` 为 true 时 `OnRootLoaded` 完成启动检查后隐藏主窗口到托盘。
+- **发布脚本**：`scripts/release.ps1 -Version 1.0.0` 执行 `dotnet publish`（Release / win-x64 / 自包含 / 非打包 / WindowsAppSDK 自包含），把发布目录压缩为 `artifacts\GitHubReleaseMonitor-v1.0.0-win-x64.zip` 并生成同名 `.sha256` 文件。
 
 ## 构建与运行
 
@@ -192,6 +206,8 @@ dotnet build src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Debug
 src\GitHubReleaseMonitor\bin\Debug\net8.0-windows10.0.19041.0\win-x64\GitHubReleaseMonitor.exe
 # 发布（自包含 .NET + WinAppSDK，可直接拷走）
 dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -r win-x64 --self-contained true
+# 或一键发布压缩包 + SHA256
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
 ```
 
 也可用 Visual Studio 2022（17.8+，安装「Windows 应用开发」工作负载）直接打开 `GitHubReleaseMonitor.sln`。
@@ -216,8 +232,8 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 - **托盘/通知**：当前由原生 `TrayIconService` + 托盘气泡实现；如需更丰富的通知中心历史/操作按钮，可再接 `Microsoft.Windows.AppNotifications`。气泡是否显示及展示时长受 Windows 通知设置/专注助手影响。
 - **系统代理**：`SocketsHttpHandler` 默认使用系统代理；如需 PAC/自定义代理，可在 `GitHubService.CreateDefaultClient` 配置 `Proxy`。
 - **列表拖拽排序 / 分栏宽度拖拽**：可加 `GridSplitter`（CommunityToolkit Labs）与拖拽排序。
-- **私有仓库**：已支持 Token；如需 GitHub Enterprise，可把 API 基地址做成设置项。私有仓库附件的 `browser_download_url` 下载可能因鉴权失败，此时请使用「打开Release发布页面」在浏览器中下载。
-- **下载续传 / 校验和**：当前下载不支持断点续传，也不校验 SHA256/签名；大文件下载中断后需重新开始。
+- **私有仓库**：已支持 Token 与自定义 GitHub API 地址（可指向 GitHub Enterprise/代理）；私有仓库附件的 `browser_download_url` 下载可能因鉴权失败，此时请使用「打开Release发布页面」在浏览器中下载。
+- **下载续传 / 校验和**：已支持 GitHub API 提供的 `digest`（SHA-256）校验；仍不支持断点续传和独立签名校验，大文件下载中断后需重新开始。
 - **AI 配置存储**：API Key 为明文保存在本机 `settings.json`；译文缓存以明文保存在 `translation-cache.json`（含 500 条上限与原文哈希校验），清理该文件即可重置缓存；运行日志位于 `logs\` 目录。
 
 ## 验证记录
@@ -235,4 +251,5 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 
 - 本轮新增（检查时同步本地软件版本）：构建通过（0 错误 0 警告）。`DetectTrackedVersionsAsync` 实测 9 个监控项目全部命中（约 4 秒）：DBeaver 记录 21.0.5、本机 26.3.1，其余项目版本一致。启动应用自动检查时日志记录 `本地版本同步: DBeaver 21.0.5 (dbeaver/dbeaver) 21.0.5 -> 26.3.1 ...`，`projects.json` 中 DBeaver 的 `CurrentVersion` 已更新为 `26.3.1`、`LocalSourcePath` 为 `C:\Program Files\DBeaver`，并持久化了其他命中项目的本地路径；本机版本等于或低于记录版本时不会降级版本号。
 
+- 本轮新增（更新闭环、GitHub 稳定性、AI 增强、系统集成与发布）：构建通过（0 错误 0 警告）；临时 mock 测试程序验证：3 分段并发（并发上限 2 时观测 `maxActive=2`、共 3 次分段请求）、SSE 流式拼接与进度到 3/3、单段 HTTP 500 自动重试后成功（总请求 4 次）、自定义提示词随请求发送、附件 SHA-256 匹配成功且不匹配时报错并清理临时文件、`StartupManager` 写入与删除 HKCU Run 值；真实应用启动并再次启动时，第二个实例退出、原进程保持单实例并记录「检测到已有实例运行，已通知其恢复主窗口并退出新实例」与「从第二次启动恢复主窗口」。
 - 本轮新增（本地版本同步完善）：构建通过（0 错误 0 警告）。启动应用后日志显示 `本地版本检测: 扫描 5 个项目，缓存命中 0 项，匹配 9 项` 并生成 `local-scan-cache.json`；`projects.json` 已持久化 `LocalDetectedVersion`、`LocalVersionEvidence`、`LocalVersionCheckedAt` 与 `LocalSourcePath`；UI Automation 读取详情区显示「本机版本: 1.9.12（检测于 …）」「本地位置: 未识别」「识别依据: 注册表 URLInfoAbout 指向 GitHub」。随后触发「立即检查更新」日志显示 `本地版本检测: 全部来自本地路径或缓存（缓存命中 5 项）`，无新增全盘扫描；点击「重新扫描本地版本」日志显示 `本地版本检测: 扫描 1 个项目，缓存命中 0 项，匹配 1 项`，验证手动强制重扫生效。
