@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.ExceptionServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using GitHubReleaseMonitor.Models;
@@ -42,6 +43,26 @@ public sealed class AiTranslationService
         string.IsNullOrWhiteSpace(settings.AiTargetLanguage) ? "简体中文" : settings.AiTargetLanguage.Trim();
 
     /// <summary>
+    /// 计算翻译配置指纹（模型、目标语言、接口地址、自定义要求、术语表）。
+    /// 用于译文缓存校验：提示词或模型变化时自动失效，不包含 API Key。
+    /// </summary>
+    public static string BuildConfigFingerprint(AppSettings settings)
+    {
+        if (settings is null) return "";
+        var raw = string.Join("\u001f", new[]
+        {
+            "translation-prompt-v2",
+            (settings.AiModel ?? "").Trim(),
+            ResolveTargetLanguage(settings),
+            (settings.AiBaseUrl ?? "").Trim().TrimEnd('/').ToLowerInvariant(),
+            (settings.AiCustomPrompt ?? "").Trim(),
+            (settings.AiGlossary ?? "").Trim(),
+            MaxChunkChars.ToString(),
+        });
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+    }
+
+    /// <summary>
     /// 翻译 Markdown 更新说明：分段并行 + SSE 流式增量回调。失败时抛出带中文说明的 InvalidOperationException。
     /// <paramref name="partial"/> 会以约 250ms 的节流频率报告当前已收到的译文快照（UI 线程安全由 Progress 保证）。
     /// </summary>
@@ -68,9 +89,15 @@ public sealed class AiTranslationService
             "2. 代码、命令、文件路径、URL、版本号、产品名和作者名保持原样，不要翻译；\n" +
             "3. 不要添加原文没有的内容；只输出译文本身，不要输出解释、前言或代码围栏。";
         var customPrompt = (settings.AiCustomPrompt ?? "").Trim();
+        var glossary = (settings.AiGlossary ?? "").Trim();
+        var ruleIndex = 4;
         if (customPrompt.Length > 0)
         {
-            systemPrompt += "\n4. 用户附加要求（必须遵守）：\n" + customPrompt;
+            systemPrompt += $"\n{ruleIndex++}. 用户附加要求（必须遵守）：\n" + customPrompt;
+        }
+        if (glossary.Length > 0)
+        {
+            systemPrompt += $"\n{ruleIndex++}. 术语表（以下术语必须严格按指定译法翻译，原文=译文，每行一条）：\n" + glossary;
         }
 
         var chunks = SplitChunks(markdown);
@@ -85,7 +112,7 @@ public sealed class AiTranslationService
         var concurrency = Math.Min(maxConcurrency, chunks.Count);
         var stopwatch = Stopwatch.StartNew();
 
-        AppLog.Info($"AI 翻译开始: chars={markdown.Length}, chunks={chunks.Count}, concurrency={concurrency}, model={model}, target={target}, endpoint={SafeEndpoint(settings.AiBaseUrl)}, customPromptChars={customPrompt.Length}");
+        AppLog.Info($"AI 翻译开始: chars={markdown.Length}, chunks={chunks.Count}, concurrency={concurrency}, model={model}, target={target}, endpoint={SafeEndpoint(settings.AiBaseUrl)}, customPromptChars={customPrompt.Length}, glossaryChars={glossary.Length}");
 
         void ReportPartial(bool force)
         {

@@ -46,6 +46,7 @@ public sealed class AiSettingsDialog : ContentDialog
     private readonly ComboBox _languageBox;
     private readonly NumberBox _concurrencyBox;
     private readonly TextBox _customPromptBox;
+    private readonly TextBox _glossaryBox;
     private readonly Button _clearCacheButton;
     private readonly TextBlock _clearCacheInfo;
     private readonly Func<Task<int>>? _clearCache;
@@ -143,8 +144,10 @@ public sealed class AiSettingsDialog : ContentDialog
         _languageBox = new ComboBox
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
+            IsEditable = true,
             ItemsSource = languages,
             SelectedItem = languages.First(l => string.Equals(l, target, StringComparison.OrdinalIgnoreCase)),
+            Text = target,
         };
 
         _concurrencyBox = new NumberBox
@@ -160,11 +163,21 @@ public sealed class AiSettingsDialog : ContentDialog
         _customPromptBox = new TextBox
         {
             Text = current.AiCustomPrompt ?? "",
-            PlaceholderText = "可选：附加翻译要求，例如保留产品名不译、使用特定术语表、语气简洁等",
+            PlaceholderText = "可选：附加翻译要求，例如保留产品名不译、语气简洁等",
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
             MinHeight = 64,
             MaxLength = 2000,
+        };
+
+        _glossaryBox = new TextBox
+        {
+            Text = current.AiGlossary ?? "",
+            PlaceholderText = "可选：每行一条“原文=译文”，例如 API=接口、Release=发布版；翻译时会严格要求模型采用",
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 64,
+            MaxLength = 3000,
         };
 
         _clearCacheButton = new Button
@@ -219,9 +232,10 @@ public sealed class AiSettingsDialog : ContentDialog
         panel.Children.Add(Labeled("API Key", _apiKeyBox));
         panel.Children.Add(Labeled("模型名称", modelRow));
         panel.Children.Add(modelsPanel);
-        panel.Children.Add(Labeled("翻译目标语言", _languageBox));
+        panel.Children.Add(Labeled("翻译目标语言（可从列表选择，也可直接输入如“繁體中文”“Français”）", _languageBox));
         panel.Children.Add(Labeled("并行翻译并发数（1–6，默认 3；越高越快但可能触发接口限流）", _concurrencyBox));
         panel.Children.Add(Labeled("附加翻译要求（可选）", _customPromptBox));
+        panel.Children.Add(Labeled("术语表（可选，每行“原文=译文”；修改后旧译文缓存会自动失效）", _glossaryBox));
         panel.Children.Add(new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -400,11 +414,19 @@ public sealed class AiSettingsDialog : ContentDialog
         result.AiBaseUrl = _baseUrlBox.Text.Trim();
         result.AiApiKey = _apiKeyBox.Password.Trim();
         result.AiModel = _modelBox.Text.Trim();
-        result.AiTargetLanguage = _languageBox.SelectedItem as string ?? "简体中文";
+        result.AiTargetLanguage = ResolveSelectedLanguage(_languageBox);
         var concurrency = double.IsNaN(_concurrencyBox.Value) ? 3 : (int)Math.Round(_concurrencyBox.Value);
         result.AiMaxConcurrency = Math.Clamp(concurrency, 1, 6);
         result.AiCustomPrompt = (_customPromptBox.Text ?? "").Trim();
+        result.AiGlossary = (_glossaryBox.Text ?? "").Trim();
         return result;
+    }
+
+    private static string ResolveSelectedLanguage(ComboBox languageBox)
+    {
+        var typed = (languageBox.Text ?? "").Trim();
+        if (typed.Length > 0) return typed;
+        return languageBox.SelectedItem is string selected && selected.Trim().Length > 0 ? selected.Trim() : "简体中文";
     }
 
     private void OnPrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)

@@ -40,21 +40,23 @@ public sealed class TranslationCacheStore
     public static string BuildKey(string repoFullName, string tagName, string targetLanguage) =>
         $"{repoFullName.Trim().ToLowerInvariant()}@{tagName.Trim()}|{targetLanguage.Trim()}";
 
-    private static string ComputeSourceHash(string markdown) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(markdown ?? "")));
+    private static string ComputeSourceHash(string markdown, string? configFingerprint = null) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            (markdown ?? "") + "\n\u001f\n" + (configFingerprint ?? ""))));
 
-    /// <summary>命中且原文哈希一致时返回译文，否则返回 null。</summary>
+    /// <summary>命中且原文哈希、翻译配置指纹均一致时返回译文，否则返回 null。</summary>
     public async Task<string?> TryGetAsync(
         string repoFullName,
         string tagName,
         string targetLanguage,
         string originalMarkdown,
+        string? configFingerprint = null,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(repoFullName) || string.IsNullOrWhiteSpace(tagName)) return null;
 
         var key = BuildKey(repoFullName, tagName, targetLanguage);
-        var hash = ComputeSourceHash(originalMarkdown);
+        var hash = ComputeSourceHash(originalMarkdown, configFingerprint);
 
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -63,7 +65,7 @@ public sealed class TranslationCacheStore
             if (!_entries.TryGetValue(key, out var entry)) return null;
             if (!string.Equals(entry.SourceHash, hash, StringComparison.OrdinalIgnoreCase))
             {
-                AppLog.Warn($"翻译缓存原文哈希不一致，忽略旧译文: {key}");
+                AppLog.Warn($"翻译缓存与当前原文或翻译配置不一致，忽略旧译文: {key}");
                 return null;
             }
             return string.IsNullOrWhiteSpace(entry.TranslatedBody) ? null : entry.TranslatedBody;
@@ -81,6 +83,7 @@ public sealed class TranslationCacheStore
         string originalMarkdown,
         string translatedBody,
         string model,
+        string? configFingerprint = null,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(repoFullName) ||
@@ -97,7 +100,7 @@ public sealed class TranslationCacheStore
             _entries[key] = new TranslationCacheEntry
             {
                 TranslatedBody = translatedBody,
-                SourceHash = ComputeSourceHash(originalMarkdown),
+                SourceHash = ComputeSourceHash(originalMarkdown, configFingerprint),
                 Model = model ?? "",
                 CreatedAt = DateTimeOffset.Now,
             };

@@ -147,6 +147,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         var model = Settings.AiModel.Trim();
         var target = AiTranslationService.ResolveTargetLanguage(Settings);
+        var configFingerprint = AiTranslationService.BuildConfigFingerprint(Settings);
         var repo = item.Config.RepoFullName;
         var tag = item.LatestRelease?.TagName?.Trim() ?? "";
         var original = item.OriginalBodyMarkdown;
@@ -157,7 +158,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             try
             {
-                var cached = await _translationCache.TryGetAsync(repo, tag, target, original);
+                var cached = await _translationCache.TryGetAsync(repo, tag, target, original, configFingerprint);
                 if (!string.IsNullOrWhiteSpace(cached))
                 {
                     if (!item.IsTranslating && item.HasOriginalBody &&
@@ -195,7 +196,7 @@ public sealed partial class MainViewModel : ObservableObject
 
             if (tag.Length > 0)
             {
-                await _translationCache.SetAsync(repo, tag, target, original, translated, model);
+                await _translationCache.SetAsync(repo, tag, target, original, translated, model, configFingerprint);
                 AppLog.Info($"AI 译文已写入缓存: {repo}@{tag}, target={target}, chars={translated.Length}");
             }
 
@@ -224,9 +225,10 @@ public sealed partial class MainViewModel : ObservableObject
             if (tag.Length == 0) return;
 
             var target = AiTranslationService.ResolveTargetLanguage(Settings);
-                var original = item.OriginalBodyMarkdown;
+            var configFingerprint = AiTranslationService.BuildConfigFingerprint(Settings);
+            var original = item.OriginalBodyMarkdown;
             var repo = item.Config.RepoFullName;
-            var cached = await _translationCache.TryGetAsync(repo, tag, target, original);
+            var cached = await _translationCache.TryGetAsync(repo, tag, target, original, configFingerprint);
             if (string.IsNullOrWhiteSpace(cached)) return;
 
             if (!ReferenceEquals(SelectedProject, item) || item.IsTranslating || item.HasTranslation || !item.HasOriginalBody) return;

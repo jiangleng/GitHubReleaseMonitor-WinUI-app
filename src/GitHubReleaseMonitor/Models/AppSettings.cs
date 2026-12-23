@@ -5,8 +5,8 @@ namespace GitHubReleaseMonitor.Models;
 /// </summary>
 public sealed class AppSettings
 {
-    /// <summary>当前设置结构版本（v3：新增 GitHub API 地址、开机启动、AI 并发与自定义提示词）。</summary>
-    public const int CurrentSettingsVersion = 3;
+    /// <summary>当前设置结构版本（v4：新增 AI 术语表；v3：GitHub API 地址、开机启动、AI 并发与自定义提示词）。</summary>
+    public const int CurrentSettingsVersion = 4;
 
     /// <summary>设置结构版本，用于迁移旧默认值。</summary>
     public int SettingsVersion { get; set; }
@@ -83,8 +83,11 @@ public sealed class AppSettings
     /// <summary>并行翻译分段的并发数（1–6，默认 3）。</summary>
     public int AiMaxConcurrency { get; set; } = 3;
 
-    /// <summary>附加给 AI 的自定义翻译要求（可留空），例如术语表或“保留命令与配置键不译”。</summary>
+    /// <summary>附加给 AI 的自定义翻译要求（可留空），例如“保留命令与配置键不译”。</summary>
     public string AiCustomPrompt { get; set; } = "";
+
+    /// <summary>AI 术语表（每行“原文=译文”或自由文本），要求模型翻译时严格保持。</summary>
+    public string AiGlossary { get; set; } = "";
 
     private static string NormalizeRepoKey(string repo) => (repo ?? "").Trim().ToLowerInvariant();
 
@@ -129,5 +132,6 @@ public sealed class AppSettings
         AiTargetLanguage = AiTargetLanguage,
         AiMaxConcurrency = AiMaxConcurrency,
         AiCustomPrompt = AiCustomPrompt,
+        AiGlossary = AiGlossary,
     };
 }
