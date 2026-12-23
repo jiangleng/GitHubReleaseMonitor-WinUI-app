@@ -20,6 +20,7 @@
 | 状态栏「发现新版本: FilmCraft v0.21.1, 检查时间: 16:29」 | 底部状态栏 `StatusText` + 检查中 `ProgressRing` |
 | 版本比较判断是否有新版本 | `VersionComparer`：SemVer（v 前缀、预发布标识 `-beta.1`、构建元数据 `+build`、缺省段补齐） |
 | 检查结果本地缓存 | `projects.json`：配置 + ETag + 最近一次 Release 快照（离线也能看上次详情） |
+| 扫描本地软件并导入监控（新增） | 工具栏「扫描本地软件」/ 文件菜单：扫描已安装程序、常见程序目录与自定义目录，识别 GitHub 仓库与本地版本，核对后批量导入并立即检查更新 |
 
 ## 技术栈
 
@@ -40,9 +41,11 @@ src/GitHubReleaseMonitor/
 ├─ Models/
 │  ├─ ReleaseModels.cs           # ReleaseAsset、ReleaseSnapshot（含展示格式化属性）
 │  ├─ ProjectConfig.cs           # 监控项目配置（仓库、当前版本、ETag、缓存 Release）
+│  ├─ ScanModels.cs              # 扫描选项、扫描结果与候选项目（ScanCandidate）
 │  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查
 ├─ Services/
-│  ├─ GitHubService.cs           # GitHub Releases API 客户端、错误映射、owner/repo 输入解析
+│  ├─ GitHubService.cs           # GitHub Releases API + 仓库搜索 API、错误映射、owner/repo 解析
+│  ├─ LocalSoftwareScanner.cs    # 本地软件扫描：注册表/目录/Git/Electron/包信息/README + GitHub 搜索匹配
 │  ├─ VersionComparer.cs         # SemVer 解析与比较
 │  ├─ Stores.cs                  # ProjectStore / SettingsStore（JSON 读写、临时文件原子替换）
 │  └─ AppPaths.cs                # LocalAppData 路径
@@ -52,7 +55,9 @@ src/GitHubReleaseMonitor/
 ├─ Controls/MarkdownTextBlock.cs # 轻量 Markdown → WinUI Inline 渲染控件
 └─ Dialogs/
    ├─ ProjectEditDialog.cs       # 添加/编辑项目（仓库格式解析、重复校验、版本校验）
-   └─ SettingsDialog.cs          # 设置
+   ├─ SettingsDialog.cs          # 设置
+   ├─ ScanOptionsDialog.cs       # 扫描来源/自定义目录/递归深度/GitHub 搜索选项
+   └─ ScanResultsDialog.cs       # 扫描候选列表（名称对应仓库、置信度、本地版本），勾选导入
 ```
 
 ## 架构与关键设计
@@ -123,6 +128,14 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - 启动时按 DPI 缩放把窗口设为 1200×800 逻辑像素，并钳制在当前显示器工作区的 94% 内、居中（防止小屏/高缩放时超出屏幕）。
 - `RootGrid.KeyboardAccelerators` 提供 F5（全部检查）、Ctrl+N（添加）、F2（编辑）、Delete（删除，带确认）。
 - 所有 `ContentDialog` 通过 `ShowDialogAsync` 统一设置 `XamlRoot` 并防重入。
+
+### 10. 扫描本地软件（`LocalSoftwareScanner`）
+
+- 三个来源：注册表 Uninstall 列表（HKLM/HKCU × 64/32 位视图，过滤系统组件、补丁、运行库、Microsoft 等发布者）；常见程序目录（`Program Files`、`Program Files (x86)`、`LocalAppData\Programs` 一级子目录）；用户自定义目录（按设置深度递归，跳过 `node_modules/.git/bin/obj/dist/build` 等噪声目录）。
+- 直接证据（置信度高）：Git 仓库 `.git/config` 的 `origin` 远程地址（版本取 `git describe --tags --abbrev=0`）；Electron `resources/app-update.yml`（`provider: github` + `owner/repo`，版本取 `package.json` 或 exe 版本信息）；`package.json` 的 `repository/homepage`；注册表 `URLInfoAbout/URLUpdateInfo`；README 中的 GitHub 链接（名称不匹配时降为中置信度且默认不勾选）。
+- 无法直连的软件进入待匹配列表（最多 80 个，按名称+版本去重），按名称调用 GitHub 仓库搜索（`/search/repositories?q=<名称> in:name&sort=stars`，最多 15 次；连续 2 次失败停止）：归一化名称（小写、去版本号/portable/setup/x64 等停用词）完全相同 → 中置信度并默认勾选；包含关系 → 低置信度不勾选。
+- 扫描结果以 `ScanCandidate` 展示（名称、`owner/repo`、本地版本、置信度、识别依据与路径），已在监控列表的项目标记「已在监控列表」且不可勾选；导入时用本地版本作为 `CurrentVersion`，批量落盘后调用 `CheckItemsAsync` 立即检查更新。
+- 扫描在后台线程执行（`Task.Run` + `IProgress<string>` 回报状态栏），取消令牌已贯通；单个注册表项/目录解析失败会被忽略，不影响整体扫描。
 
 ## 构建与运行
 

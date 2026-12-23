@@ -20,15 +20,18 @@ public sealed partial class MainWindow : Window
     private readonly GitHubService _githubService = new();
     private readonly ProjectStore _projectStore = new();
     private readonly SettingsStore _settingsStore = new();
+    private readonly LocalSoftwareScanner _scanner;
     private readonly DispatcherTimer _autoCheckTimer = new() { Interval = TimeSpan.FromMinutes(1) };
 
     private bool _isLoaded;
     private bool _dialogOpen;
+    private bool _isScanning;
     private DateTimeOffset _lastAutoCheck = DateTimeOffset.MinValue;
 
     public MainWindow()
     {
         ViewModel = new MainViewModel(_githubService, _projectStore, _settingsStore);
+        _scanner = new LocalSoftwareScanner(_githubService);
         InitializeComponent();
 
         _autoCheckTimer.Tick += OnAutoCheckTimerTick;
@@ -114,6 +117,8 @@ public sealed partial class MainWindow : Window
     private async void OnEditSelectedClick(object sender, RoutedEventArgs e) => await EditSelectedAsync();
 
     private async void OnDeleteSelectedClick(object sender, RoutedEventArgs e) => await DeleteSelectedAsync();
+
+    private async void OnScanLocalClick(object sender, RoutedEventArgs e) => await ScanLocalSoftwareAsync();
 
     private async void OnUpdateToLatestClick(object sender, RoutedEventArgs e) => await UpdateSelectedToLatestAsync();
 
@@ -281,6 +286,98 @@ public sealed partial class MainWindow : Window
         ViewModel.SetStatus(interval > 0
             ? $"设置已保存，每 {interval} 分钟自动检查一次"
             : "设置已保存，已关闭自动检查");
+    }
+
+    // ── 扫描本地软件并导入 ────────────────────────────────────────
+
+    private async Task ScanLocalSoftwareAsync()
+    {
+        if (_isScanning || _dialogOpen) return;
+        _isScanning = true;
+        try
+        {
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            var optionsDialog = new ScanOptionsDialog(hwnd);
+            await ShowDialogAsync(optionsDialog);
+            if (optionsDialog.Options is null) return;
+            var options = optionsDialog.Options;
+
+            var progress = new Progress<string>(message => ViewModel.SetStatus(message));
+            ViewModel.SetStatus("正在扫描本地软件...");
+            var result = await _scanner.ScanAsync(options, ViewModel.Settings.GitHubToken, progress);
+
+            var existing = ViewModel.Projects
+                .Select(p => p.RepoFullName)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var candidate in result.Candidates)
+            {
+                candidate.AlreadyMonitored = existing.Contains(candidate.RepoFullName);
+                if (candidate.AlreadyMonitored) candidate.IsSelected = false;
+            }
+
+            if (result.Candidates.Count == 0)
+            {
+                var message = "未发现可导入的 GitHub 开源软件候选。\n\n" +
+                              "可尝试：\n" +
+                              "· 在“扫描本地软件”中勾选“自定义目录”并添加软件所在目录（例如便携软件的解压目录或本地 Git 仓库）；\n" +
+                              "· 对未识别的软件，可在“添加项目”中手动输入 GitHub 仓库。";
+                if (result.Warnings.Count > 0)
+                    message += "\n\n提示：\n" + string.Join("\n", result.Warnings.Take(4));
+                ViewModel.SetStatus("扫描完成：未发现候选项目");
+                await ShowMessageAsync("扫描完成", message);
+                return;
+            }
+
+            var dialog = new ScanResultsDialog(result.Candidates, result.Warnings);
+            await ShowDialogAsync(dialog);
+            var selected = dialog.SelectedCandidates;
+            if (selected.Count == 0)
+            {
+                ViewModel.SetStatus("扫描完成：未导入任何项目");
+                return;
+            }
+
+            var added = new List<ProjectItemViewModel>();
+            foreach (var candidate in selected)
+            {
+                var config = new ProjectConfig
+                {
+                    Id = Guid.NewGuid(),
+                    Name = candidate.Name,
+                    Owner = candidate.Owner,
+                    Repo = candidate.Repo,
+                    CurrentVersion = candidate.LocalVersion,
+                    IncludePrerelease = false,
+                };
+                added.Add(ViewModel.AddProject(config));
+            }
+
+            await ViewModel.SaveProjectsAsync();
+            ViewModel.RefreshSummary();
+            ViewModel.SetStatus($"已导入 {added.Count} 个项目，正在检查更新...");
+            await ViewModel.CheckItemsAsync(added);
+        }
+        catch (Exception ex)
+        {
+            ViewModel.SetStatus("扫描失败");
+            await ShowMessageAsync("扫描失败", $"扫描本地软件时出错：{ex.Message}");
+        }
+        finally
+        {
+            _isScanning = false;
+        }
+    }
+
+    private async Task ShowMessageAsync(string title, string message)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
+            CloseButtonText = "确定",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        await ShowDialogAsync(dialog);
     }
 
     // ── 复制与打开链接 ────────────────────────────────────────────

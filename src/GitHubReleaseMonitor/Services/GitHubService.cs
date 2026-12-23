@@ -26,6 +26,25 @@ public sealed class ReleaseFetchResult
 /// GitHub Releases API 客户端。
 /// 文档：https://docs.github.com/rest/releases/releases
 /// </summary>
+/// <summary>GitHub 仓库搜索结果中的一项。</summary>
+public sealed class RepoSearchItem
+{
+    public string Owner { get; init; } = "";
+    public string Repo { get; init; } = "";
+    public string FullName => $"{Owner}/{Repo}";
+    public int Stargazers { get; init; }
+    public bool Fork { get; init; }
+    public bool Archived { get; init; }
+    public string Description { get; init; } = "";
+}
+
+/// <summary>GitHub 仓库搜索响应。</summary>
+public sealed class RepoSearchResponse
+{
+    public List<RepoSearchItem> Items { get; init; } = new();
+    public string? Error { get; init; }
+}
+
 public sealed class GitHubService
 {
     private readonly HttpClient _http;
@@ -171,6 +190,88 @@ public sealed class GitHubService
         }
     }
 
+    /// <summary>按名称搜索 GitHub 仓库（按 Star 数降序），用于本地软件扫描的仓库匹配。</summary>
+    public async Task<RepoSearchResponse> SearchRepositoriesAsync(
+        string query,
+        string? token,
+        int limit = 5,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return new RepoSearchResponse { Error = "搜索关键词为空" };
+
+        var url = "https://api.github.com/search/repositories" +
+                  $"?q={Uri.EscapeDataString(query)}&sort=stars&order=desc&per_page={Math.Clamp(limit, 1, 10)}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (!string.IsNullOrWhiteSpace(token))
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
+
+        try
+        {
+            using var response = await _http
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+
+            if (!response.IsSuccessStatusCode)
+                return new RepoSearchResponse { Error = DescribeSearchHttpError(response) };
+
+            await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var dto = await JsonSerializer.DeserializeAsync<GitHubSearchDto>(stream, JsonOptions, ct)
+                .ConfigureAwait(false);
+            var items = new List<RepoSearchItem>();
+            if (dto?.Items is not null)
+            {
+                foreach (var item in dto.Items)
+                {
+                    if (string.IsNullOrWhiteSpace(item.FullName)) continue;
+                    var slash = item.FullName.IndexOf('/');
+                    if (slash <= 0 || slash >= item.FullName.Length - 1) continue;
+                    var owner = item.FullName[..slash];
+                    var repo = item.FullName[(slash + 1)..];
+                    if (!IsValid(owner) || !IsValid(repo)) continue;
+                    items.Add(new RepoSearchItem
+                    {
+                        Owner = owner,
+                        Repo = repo,
+                        Stargazers = item.StargazersCount,
+                        Fork = item.Fork,
+                        Archived = item.Archived,
+                        Description = item.Description ?? "",
+                    });
+                }
+            }
+            return new RepoSearchResponse { Items = items };
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new RepoSearchResponse { Error = "GitHub 搜索超时（20 秒），请检查网络连接" };
+        }
+        catch (HttpRequestException ex)
+        {
+            return new RepoSearchResponse { Error = $"GitHub 搜索网络错误：{ex.Message}" };
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return new RepoSearchResponse { Error = $"GitHub 搜索出错：{ex.Message}" };
+        }
+    }
+
+    private static string DescribeSearchHttpError(HttpResponseMessage response)
+    {
+        switch (response.StatusCode)
+        {
+            case HttpStatusCode.Forbidden:
+            case HttpStatusCode.TooManyRequests:
+                return "GitHub 搜索 API 速率受限（匿名每小时 10 次搜索，配置 Token 后为 30 次/分钟），请配置 Token 或稍后重试。";
+            case HttpStatusCode.Unauthorized:
+                return "GitHub Token 无效或已过期（HTTP 401），请到“设置”中检查。";
+            case HttpStatusCode.UnprocessableEntity:
+                return "GitHub 搜索查询无效（HTTP 422）。";
+            default:
+                return $"GitHub 搜索失败（HTTP {(int)response.StatusCode}）";
+        }
+    }
+
     private static string DescribeHttpError(HttpResponseMessage response, string owner, string repo)
     {
         switch (response.StatusCode)
@@ -240,6 +341,20 @@ public sealed class GitHubService
                 })
                 .ToList(),
         };
+    }
+
+    private sealed class GitHubSearchDto
+    {
+        [JsonPropertyName("items")] public List<GitHubSearchItemDto>? Items { get; set; }
+    }
+
+    private sealed class GitHubSearchItemDto
+    {
+        [JsonPropertyName("full_name")] public string? FullName { get; set; }
+        [JsonPropertyName("stargazers_count")] public int StargazersCount { get; set; }
+        [JsonPropertyName("fork")] public bool Fork { get; set; }
+        [JsonPropertyName("archived")] public bool Archived { get; set; }
+        [JsonPropertyName("description")] public string? Description { get; set; }
     }
 
     private sealed class GitHubAuthorDto

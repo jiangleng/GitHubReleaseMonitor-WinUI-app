@@ -61,6 +61,11 @@
                         <FontIcon Glyph="&#xE74D;" />
                     </MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="扫描本地软件..." Click="OnScanLocalClick">
+                    <MenuFlyoutItem.Icon>
+                        <FontIcon Glyph="&#xE721;" />
+                    </MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="设置" Click="OnSettingsClick">
                     <MenuFlyoutItem.Icon>
@@ -127,6 +132,16 @@
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE710;" FontSize="14" />
                             <TextBlock Text="添加项目" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button
+                        Style="{StaticResource ToolbarButtonStyle}"
+                        Click="OnScanLocalClick"
+                        ToolTipService.ToolTip="扫描本机已安装的 GitHub 开源软件并导入监控">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE721;" FontSize="14" />
+                            <TextBlock Text="扫描本地软件" />
                         </StackPanel>
                     </Button>
 

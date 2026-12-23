@@ -170,6 +170,13 @@ public sealed partial class MainViewModel : ObservableObject
         await RunCheckAsync(new[] { item }, $"正在检查 {item.Name} ...", single: true);
     }
 
+    /// <summary>检查指定的一批项目（例如扫描导入后立即检查），刷新状态栏。</summary>
+    public async Task CheckItemsAsync(IReadOnlyList<ProjectItemViewModel> items)
+    {
+        if (IsCheckingAll || items.Count == 0) return;
+        await RunCheckAsync(items, $"正在检查新导入的 {items.Count} 个项目...", single: false);
+    }
+
     /// <summary>检查单个项目并刷新状态栏（用于新增 / 编辑后立即刷新）。</summary>
     public async Task CheckSingleAsync(ProjectItemViewModel item)
     {

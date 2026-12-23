@@ -1,0 +1,1145 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using GitHubReleaseMonitor.Models;
+using Microsoft.Win32;
+
+namespace GitHubReleaseMonitor.Services;
+
+/// <summary>
+/// 扫描本机已安装的程序、常见程序目录与用户指定目录，识别对应的 GitHub 仓库和本地版本。
+/// 直接证据（Git remote、Electron app-update.yml、package.json、注册表 URL、README 链接）优先；
+/// 无法直连的软件按名称调用 GitHub 仓库搜索进行匹配。
+/// </summary>
+public sealed class LocalSoftwareScanner
+{
+    private readonly GitHubService _github;
+
+    public LocalSoftwareScanner(GitHubService github) => _github = github;
+
+    private const int MaxSearchQueries = 15;
+    private const int MaxPendingCandidates = 80;
+    private const int MaxReadmeBytes = 128 * 1024;
+    private const int MaxVisitedDirectoriesPerRoot = 4000;
+
+    private sealed record PendingCandidate(string Name, string Version, string SourcePath, string Evidence, bool Prefer);
+
+    private sealed record DirectHit(string Owner, string Repo, string Version, string Evidence);
+
+    private sealed record ExeInfo(string Name, string Version);
+
+    private static readonly (RegistryHive Hive, RegistryView View, string SubKey)[] UninstallRoots =
+    {
+        (RegistryHive.LocalMachine, RegistryView.Registry64, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (RegistryHive.LocalMachine, RegistryView.Registry32, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (RegistryHive.CurrentUser, RegistryView.Registry64, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (RegistryHive.CurrentUser, RegistryView.Registry32, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    };
+
+    private static readonly Regex GitHubUrlRegex = new(
+        @"github\.com[/:]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex KbNameRegex = new(@"^KB\d{5,}", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex VersionNumberRegex = new(@"\b\d+(?:\.\d+)*\b", RegexOptions.Compiled);
+
+    private static readonly Regex VersionRegex = new(@"\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z.]+)?", RegexOptions.Compiled);
+
+    private static readonly string[] ExcludedPublisherPrefixes =
+    {
+        "Microsoft", "Windows", "Intel", "NVIDIA", "AMD", "Realtek", "Apple", "Google",
+    };
+
+    private static readonly string[] ExcludedNameKeywords =
+    {
+        "Update for", "Security Update", "Hotfix", "Service Pack", "Redistributable", "Runtime", "SDK", "Driver",
+        "Language Pack", "Visual C++", ".NET", "DirectX", "Hosting Bundle", "Click-to-Run", "Patch",
+        "Extension", "Component", "Plug-in", "Plugin for", "Add-in", "Templates", "Windows ", "WinRT",
+        "Diagnostic", "Support Assistant",
+    };
+
+    private static readonly HashSet<string> NameStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "portable", "setup", "installer", "install", "desktop", "client", "release", "releases",
+        "windows", "win", "win32", "win64", "x64", "x86", "amd64", "app", "application",
+    };
+
+    private static readonly HashSet<string> ExeNoiseNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "setup", "install", "installer", "unins000", "unins001", "update", "updater", "squirrel",
+        "crashpad_handler", "notification_helper", "elevation_service", "createdump", "chrome_proxy",
+        "vcredist_x64", "vcredist_x86", "vc_redist.x64", "vc_redist.x86", "7za", "zstd", "ffmpeg", "ffprobe",
+        "download", "elevate", "uninstall", "maintenancetool",
+    };
+
+    private static readonly HashSet<string> SkippedDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "node_modules", ".git", ".svn", ".hg", ".vs", ".idea", ".vscode", ".venv", "venv", "env",
+        "obj", "bin", "packages", "target", "TestResults", "__pycache__", "dist", "build", "out",
+        ".next", ".nuxt", "vendor", "third_party", "third-party",
+    };
+
+    private static readonly HashSet<string> ReservedOwners = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "topics", "sponsors", "features", "marketplace", "settings", "login", "apps", "orgs",
+        "collections", "trending", "explore", "issues", "pulls", "notifications", "new", "about",
+        "pricing", "enterprise", "security", "customer-stories", "readme", "github",
+    };
+
+    private static readonly HashSet<string> ReservedRepos = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "issues", "pulls", "releases", "actions", "sponsors", "marketplace", "apps", "features",
+        "settings", "login", "signup", "notifications", "explore", "topics", "trending", "about",
+    };
+
+    /// <summary>执行一次完整扫描。</summary>
+    public async Task<ScanResult> ScanAsync(
+        ScanOptions options,
+        string? token,
+        IProgress<string>? progress,
+        CancellationToken ct = default)
+    {
+        var result = new ScanResult();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pending = new List<PendingCandidate>();
+
+        void Emit(ScanCandidate candidate)
+        {
+            if (!GitHubService.TryParseRepo($"{candidate.Owner}/{candidate.Repo}", out var owner, out var repo))
+                return;
+            var full = $"{owner}/{repo}";
+            if (!seen.Add(full)) return;
+            candidate.Owner = owner;
+            candidate.Repo = repo;
+            candidate.Name = CleanDisplayName(candidate.Name);
+            if (candidate.Name.Length == 0) candidate.Name = repo;
+            candidate.LocalVersion = CleanVersion(candidate.LocalVersion);
+            result.Candidates.Add(candidate);
+        }
+
+        void AddPending(string name, string version, string sourcePath, string evidence, bool prefer)
+        {
+            var clean = CleanDisplayName(name);
+            if (clean.Length < 2 || IsExcludedName(clean, null)) return;
+            if (pending.Count >= MaxPendingCandidates) return;
+            var key = NormalizeName(clean) + "|" + CleanVersion(version);
+            if (pending.Any(p => NormalizeName(p.Name) + "|" + CleanVersion(p.Version) == key)) return;
+            pending.Add(new PendingCandidate(clean, CleanVersion(version), sourcePath ?? "", evidence, prefer));
+        }
+
+        await Task.Run(() =>
+        {
+            if (options.ScanInstalledPrograms)
+            {
+                progress?.Report("正在扫描已安装程序...");
+                try
+                {
+                    ScanInstalledPrograms(Emit, AddPending, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    result.Warnings.Add($"扫描已安装程序失败：{ex.Message}");
+                }
+            }
+
+            if (options.ScanCommonProgramDirs)
+            {
+                progress?.Report("正在扫描常见程序目录...");
+                try
+                {
+                    ScanCommonProgramDirs(Emit, AddPending, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    result.Warnings.Add($"扫描常见程序目录失败：{ex.Message}");
+                }
+            }
+
+            if (options.ScanCustomDirectories && options.CustomDirectories.Count > 0)
+            {
+                progress?.Report("正在扫描自定义目录...");
+                try
+                {
+                    ScanCustomDirectories(options, Emit, AddPending, result, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    result.Warnings.Add($"扫描自定义目录失败：{ex.Message}");
+                }
+            }
+        }, ct).ConfigureAwait(false);
+
+        if (options.UseGitHubSearch && pending.Count > 0)
+        {
+            await SearchPendingAsync(pending, token, progress, result, seen, ct).ConfigureAwait(false);
+        }
+
+        result.Candidates.Sort((a, b) =>
+        {
+            var c = a.Confidence.CompareTo(b.Confidence);
+            return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
+        });
+
+        return result;
+    }
+
+    // ── GitHub 搜索匹配待识别软件 ─────────────────────────────────────
+
+    private async Task SearchPendingAsync(
+        List<PendingCandidate> pending,
+        string? token,
+        IProgress<string>? progress,
+        ScanResult result,
+        HashSet<string> seen,
+        CancellationToken ct)
+    {
+        var searchedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ordered = pending.OrderByDescending(p => p.Prefer).ThenBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+        var total = 0;
+        var consecutiveErrors = 0;
+
+        foreach (var item in ordered)
+        {
+            ct.ThrowIfCancellationRequested();
+            var target = NormalizeName(item.Name);
+            if (target.Length < 2) continue;
+            if (!searchedNames.Add(target)) continue;
+
+            var query = BuildSearchQuery(item.Name);
+            if (query.Length == 0) continue;
+
+            if (total >= MaxSearchQueries)
+            {
+                result.Warnings.Add($"GitHub 搜索次数达到上限（{MaxSearchQueries} 次），其余 {Math.Max(0, ordered.Count - total)} 个未识别软件未进行搜索匹配。");
+                break;
+            }
+
+            total++;
+            progress?.Report($"正在通过 GitHub 搜索匹配（{total}/{Math.Min(MaxSearchQueries, ordered.Count)}）：{item.Name} ...");
+
+            var response = await _github.SearchRepositoriesAsync(query, token, 5, ct).ConfigureAwait(false);
+            if (response.Error is not null)
+            {
+                consecutiveErrors++;
+                if (!result.Warnings.Contains(response.Error)) result.Warnings.Add(response.Error);
+                if (consecutiveErrors >= 2)
+                {
+                    result.Warnings.Add("连续搜索失败，已停止 GitHub 搜索匹配。");
+                    break;
+                }
+                continue;
+            }
+            consecutiveErrors = 0;
+
+            var (best, exact) = PickBest(item.Name, response.Items);
+            if (best is null) continue;
+            if (!seen.Add(best.FullName)) continue;
+
+            result.Candidates.Add(new ScanCandidate
+            {
+                Name = item.Name,
+                Owner = best.Owner,
+                Repo = best.Repo,
+                LocalVersion = CleanVersion(item.Version),
+                Evidence = (exact ? "GitHub 搜索（名称完全匹配）" : "GitHub 搜索（名称相近，请核对）") + " · " + item.Evidence,
+                SourcePath = item.SourcePath,
+                Confidence = exact ? ScanConfidence.Medium : ScanConfidence.Low,
+                IsSelected = exact,
+            });
+        }
+    }
+
+    private static (RepoSearchItem? Best, bool Exact) PickBest(string name, IReadOnlyList<RepoSearchItem> items)
+    {
+        var target = NormalizeName(name);
+        if (target.Length < 2) return (null, false);
+
+        RepoSearchItem? partial = null;
+        foreach (var item in items)
+        {
+            var repoKey = NormalizeName(item.Repo);
+            if (repoKey == target) return (item, true);
+            if (partial is null && repoKey.Length >= 3 &&
+                (target.Contains(repoKey, StringComparison.Ordinal) || repoKey.Contains(target, StringComparison.Ordinal)))
+            {
+                partial = item;
+            }
+        }
+        return (partial, false);
+    }
+
+    private static string BuildSearchQuery(string name)
+    {
+        var text = VersionNumberRegex.Replace(name, " ");
+        text = Regex.Replace(text, @"[^A-Za-z0-9 ._\-]+", " ");
+        text = Regex.Replace(text, @"\s+", " ").Trim();
+        if (text.Length == 0) return "";
+        var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(3);
+        return string.Join(' ', words) + " in:name";
+    }
+
+    // ── 扫描来源 1：已安装程序（注册表 Uninstall） ─────────────────────
+
+    private void ScanInstalledPrograms(Action<ScanCandidate> emit, Action<string, string, string, string, bool> addPending, CancellationToken ct)
+    {
+        foreach (var root in UninstallRoots)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var baseKey = RegistryKey.OpenBaseKey(root.Hive, root.View);
+                using var uninstall = baseKey.OpenSubKey(root.SubKey);
+                if (uninstall is null) continue;
+
+                foreach (var subName in uninstall.GetSubKeyNames())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        using var key = uninstall.OpenSubKey(subName);
+                        if (key is null) continue;
+
+                        var displayName = (key.GetValue("DisplayName") as string)?.Trim();
+                        if (string.IsNullOrWhiteSpace(displayName) || displayName.Length < 2) continue;
+                        if (Convert.ToInt32(key.GetValue("SystemComponent") ?? 0) == 1) continue;
+                        if (!string.IsNullOrWhiteSpace(key.GetValue("ParentKeyName") as string)) continue;
+
+                        var releaseType = (key.GetValue("ReleaseType") as string) ?? "";
+                        if (releaseType.Contains("Update", StringComparison.OrdinalIgnoreCase) ||
+                            releaseType.Contains("Hotfix", StringComparison.OrdinalIgnoreCase) ||
+                            releaseType.Contains("Security", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        var publisher = (key.GetValue("Publisher") as string)?.Trim() ?? "";
+                        if (IsExcludedName(displayName, publisher)) continue;
+
+                        var version = (key.GetValue("DisplayVersion") as string)?.Trim() ?? "";
+                        var installLocation = NormalizeDirectory((key.GetValue("InstallLocation") as string) ?? "");
+                        var urlInfo = (key.GetValue("URLInfoAbout") as string) ?? "";
+                        var urlUpdate = (key.GetValue("URLUpdateInfo") as string) ?? "";
+
+                        DirectHit? hit = null;
+                        if (TryParseGithubUrl(urlInfo, out var uo, out var ur))
+                            hit = new DirectHit(uo, ur, version, "注册表 URLInfoAbout 指向 GitHub");
+                        else if (TryParseGithubUrl(urlUpdate, out uo, out ur))
+                            hit = new DirectHit(uo, ur, version, "注册表 URLUpdateInfo 指向 GitHub");
+
+                        if (hit is null && Directory.Exists(installLocation))
+                        {
+                            hit = TryReadElectronInfo(installLocation, ct)
+                                  ?? TryReadPackageJsonRepo(installLocation, ct)
+                                  ?? TryReadGitRemote(installLocation, ct);
+                            if (hit is null)
+                            {
+                                var readmeHit = TryFindReadmeGithubRepo(installLocation, displayName, ct);
+                                if (readmeHit is not null)
+                                {
+                                    hit = readmeHit;
+                                }
+                            }
+
+                            if (hit is not null && string.IsNullOrWhiteSpace(hit.Version))
+                            {
+                                var exeVersion = TryReadExeFromDirectory(installLocation, 2, ct)?.Version;
+                                if (!string.IsNullOrWhiteSpace(exeVersion))
+                                    hit = hit with { Version = exeVersion };
+                            }
+                        }
+
+                        if (hit is not null)
+                        {
+                            if (string.IsNullOrWhiteSpace(hit.Version)) hit = hit with { Version = version };
+                            emit(new ScanCandidate
+                            {
+                                Name = displayName,
+                                Owner = hit.Owner,
+                                Repo = hit.Repo,
+                                LocalVersion = hit.Version,
+                                Evidence = hit.Evidence,
+                                SourcePath = installLocation,
+                                Confidence = hit.Evidence.Contains("README", StringComparison.Ordinal) && !IsNameMatch(hit.Owner, hit.Repo, displayName)
+                                    ? ScanConfidence.Medium
+                                    : ScanConfidence.High,
+                                IsSelected = true,
+                            });
+                        }
+                        else
+                        {
+                            addPending(displayName, version, installLocation, "已安装程序（注册表）", installLocation.Length > 0);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // 单个注册表项损坏或无权访问时跳过
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // 某个注册表视图无法打开时继续
+            }
+        }
+    }
+
+    // ── 扫描来源 2：常见程序目录 ─────────────────────────────────────
+
+    private void ScanCommonProgramDirs(Action<ScanCandidate> emit, Action<string, string, string, string, bool> addPending, CancellationToken ct)
+    {
+        var roots = new List<string>();
+        AddIfExists(roots, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+        AddIfExists(roots, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
+        AddIfExists(roots, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"));
+
+        foreach (var root in roots.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            string[] children;
+            try
+            {
+                children = Directory.GetDirectories(root);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var dir in children)
+            {
+                ct.ThrowIfCancellationRequested();
+                var dirName = Path.GetFileName(dir);
+                if (dirName.Length == 0 || dirName.StartsWith('.')) continue;
+                if (IsExcludedName(dirName, null)) continue;
+
+                try
+                {
+                    if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var directHit = TryReadElectronInfo(dir, ct)
+                                    ?? TryReadPackageJsonRepo(dir, ct)
+                                    ?? TryReadGitRemote(dir, ct);
+                    var readmeHit = directHit is null ? TryFindReadmeGithubRepo(dir, dirName, ct) : null;
+                    var hit = directHit ?? readmeHit;
+                    if (hit is not null)
+                    {
+                        var version = hit.Version;
+                        if (string.IsNullOrWhiteSpace(version))
+                            version = TryReadExeFromDirectory(dir, 2, ct)?.Version ?? "";
+                        var isReadmeMismatch = readmeHit is not null && !IsNameMatch(hit.Owner, hit.Repo, dirName);
+                        emit(new ScanCandidate
+                        {
+                            Name = dirName,
+                            Owner = hit.Owner,
+                            Repo = hit.Repo,
+                            LocalVersion = version,
+                            Evidence = hit.Evidence,
+                            SourcePath = dir,
+                            Confidence = isReadmeMismatch ? ScanConfidence.Medium : ScanConfidence.High,
+                            IsSelected = true,
+                        });
+                    }
+                    else
+                    {
+                        var exe = TryReadExeFromDirectory(dir, 2, ct);
+                        var name = !string.IsNullOrWhiteSpace(exe?.Name) ? exe!.Name : dirName;
+                        addPending(name, exe?.Version ?? "", dir, "常见程序目录", true);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // 忽略无权限或解析失败的目录
+                }
+            }
+        }
+    }
+
+    // ── 扫描来源 3：自定义目录 ───────────────────────────────────────
+
+    private void ScanCustomDirectories(
+        ScanOptions options,
+        Action<ScanCandidate> emit,
+        Action<string, string, string, string, bool> addPending,
+        ScanResult result,
+        CancellationToken ct)
+    {
+        foreach (var root in options.CustomDirectories.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!Directory.Exists(root))
+            {
+                result.Warnings.Add($"目录不存在：{root}");
+                continue;
+            }
+
+            var visited = 0;
+            var truncated = false;
+
+            void Walk(string dir, int depth)
+            {
+                if (truncated) return;
+                ct.ThrowIfCancellationRequested();
+                if (++visited > MaxVisitedDirectoriesPerRoot)
+                {
+                    truncated = true;
+                    return;
+                }
+
+                var dirName = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (dirName.Length == 0) dirName = dir;
+
+                try
+                {
+                    var gitHit = TryReadGitRemote(dir, ct);
+                    if (gitHit is not null)
+                    {
+                        emit(new ScanCandidate
+                        {
+                            Name = dirName,
+                            Owner = gitHit.Owner,
+                            Repo = gitHit.Repo,
+                            LocalVersion = gitHit.Version,
+                            Evidence = gitHit.Evidence,
+                            SourcePath = dir,
+                            Confidence = ScanConfidence.High,
+                            IsSelected = true,
+                        });
+                    }
+                    else
+                    {
+                        var directHit = TryReadElectronInfo(dir, ct) ?? TryReadPackageJsonRepo(dir, ct);
+                        var readmeHit = directHit is null ? TryFindReadmeGithubRepo(dir, dirName, ct) : null;
+                        var hit = directHit ?? readmeHit;
+                        if (hit is not null)
+                        {
+                            var match = IsNameMatch(hit.Owner, hit.Repo, dirName);
+                            var version = hit.Version;
+                            if (string.IsNullOrWhiteSpace(version))
+                                version = TryReadExeFromDirectory(dir, 1, ct)?.Version ?? "";
+                            var isReadmeMismatch = readmeHit is not null && !match;
+                            emit(new ScanCandidate
+                            {
+                                Name = dirName,
+                                Owner = hit.Owner,
+                                Repo = hit.Repo,
+                                LocalVersion = version,
+                                Evidence = hit.Evidence,
+                                SourcePath = dir,
+                                Confidence = isReadmeMismatch ? ScanConfidence.Medium : ScanConfidence.High,
+                                IsSelected = !isReadmeMismatch,
+                            });
+                        }
+                        else
+                        {
+                            var exe = ReadTopLevelExe(dir, ct);
+                            if (exe is not null)
+                                addPending(exe.Name, exe.Version, dir, "自定义目录中的可执行文件", false);
+                        }
+                    }
+
+                    if (depth + 1 >= options.MaxDepth) return;
+
+                    string[] children;
+                    try
+                    {
+                        children = Directory.GetDirectories(dir);
+                    }
+                    catch
+                    {
+                        return;
+                    }
+
+                    foreach (var child in children)
+                    {
+                        if (truncated) return;
+                        var childName = Path.GetFileName(child);
+                        if (IsSkippedDirectory(childName)) continue;
+                        try
+                        {
+                            var attrs = File.GetAttributes(child);
+                            if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Hidden)) != 0) continue;
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+                        Walk(child, depth + 1);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // 忽略无权限或解析失败的目录
+                }
+            }
+
+            Walk(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), 0);
+            if (truncated)
+                result.Warnings.Add($"目录 {root} 的子目录过多（超过 {MaxVisitedDirectoriesPerRoot} 个），已跳过其余部分。");
+        }
+    }
+
+    // ── 直接证据探测 ────────────────────────────────────────────────
+
+    private static DirectHit? TryReadElectronInfo(string dir, CancellationToken ct)
+    {
+        var ymlPaths = new[]
+        {
+            Path.Combine(dir, "resources", "app-update.yml"),
+            Path.Combine(dir, "app-update.yml"),
+            Path.Combine(dir, "resources", "update.yml"),
+        };
+
+        foreach (var path in ymlPaths)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!File.Exists(path)) continue;
+            try
+            {
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var raw in ReadTextLimited(path, 64 * 1024).Split('\n'))
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith('#')) continue;
+                    var idx = line.IndexOf(':');
+                    if (idx <= 0) continue;
+                    var key = line[..idx].Trim();
+                    var value = line[(idx + 1)..].Trim().Trim('"', '\'');
+                    if (key is "provider" or "owner" or "repo") map[key] = value;
+                }
+
+                if (map.TryGetValue("provider", out var provider) &&
+                    !provider.Equals("github", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!map.TryGetValue("owner", out var owner) || !map.TryGetValue("repo", out var repo))
+                    continue;
+                if (!GitHubService.TryParseRepo($"{owner}/{repo}", out var o, out var r))
+                    continue;
+
+                var version = TryReadPackageJsonVersion(Path.Combine(dir, "resources", "app", "package.json"))
+                              ?? TryReadPackageJsonVersion(Path.Combine(dir, "package.json"))
+                              ?? TryReadExeFromDirectory(dir, 1, ct)?.Version
+                              ?? "";
+                return new DirectHit(o, r, version, "Electron app-update.yml");
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // 继续尝试下一个位置
+            }
+        }
+        return null;
+    }
+
+    private static string? TryReadPackageJsonVersion(string path)
+    {
+        if (!File.Exists(path)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(ReadTextLimited(path, 256 * 1024));
+            if (doc.RootElement.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String)
+                return v.GetString();
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static DirectHit? TryReadPackageJsonRepo(string dir, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var path = Path.Combine(dir, "package.json");
+        if (!File.Exists(path)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(ReadTextLimited(path, 256 * 1024));
+            var root = doc.RootElement;
+            var version = root.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString() ?? ""
+                : "";
+
+            string? repoText = null;
+            if (root.TryGetProperty("repository", out var repoEl))
+            {
+                if (repoEl.ValueKind == JsonValueKind.String) repoText = repoEl.GetString();
+                else if (repoEl.ValueKind == JsonValueKind.Object &&
+                         repoEl.TryGetProperty("url", out var urlEl) && urlEl.ValueKind == JsonValueKind.String)
+                    repoText = urlEl.GetString();
+            }
+            if (TryParseGithubUrl(repoText ?? "", out var o, out var r))
+                return new DirectHit(o, r, version, "package.json repository");
+
+            if (root.TryGetProperty("homepage", out var hp) && hp.ValueKind == JsonValueKind.String &&
+                TryParseGithubUrl(hp.GetString() ?? "", out o, out r))
+                return new DirectHit(o, r, version, "package.json homepage");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static DirectHit? TryReadGitRemote(string dir, CancellationToken ct)
+    {
+        try
+        {
+            var gitPath = Path.Combine(dir, ".git");
+            string configPath;
+            if (Directory.Exists(gitPath))
+            {
+                configPath = Path.Combine(gitPath, "config");
+            }
+            else if (File.Exists(gitPath))
+            {
+                var first = File.ReadLines(gitPath).FirstOrDefault()?.Trim() ?? "";
+                if (!first.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase)) return null;
+                var target = first["gitdir:".Length..].Trim();
+                if (!Path.IsPathRooted(target)) target = Path.GetFullPath(Path.Combine(dir, target));
+                configPath = Path.Combine(target, "config");
+            }
+            else
+            {
+                return null;
+            }
+
+            if (!File.Exists(configPath)) return null;
+
+            string? originUrl = null;
+            string? anyUrl = null;
+            var inOrigin = false;
+            foreach (var raw in File.ReadLines(configPath))
+            {
+                ct.ThrowIfCancellationRequested();
+                var line = raw.Trim();
+                if (line.StartsWith('['))
+                {
+                    inOrigin = line.StartsWith("[remote ", StringComparison.OrdinalIgnoreCase) &&
+                               line.Contains("\"origin\"", StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+                if (line.StartsWith("url", StringComparison.OrdinalIgnoreCase))
+                {
+                    var idx = line.IndexOf('=');
+                    if (idx < 0) continue;
+                    var url = line[(idx + 1)..].Trim();
+                    if (inOrigin)
+                    {
+                        originUrl = url;
+                        break;
+                    }
+                    anyUrl ??= url;
+                }
+            }
+
+            var candidate = originUrl ?? anyUrl;
+            if (candidate is null || !candidate.Contains("github.com", StringComparison.OrdinalIgnoreCase)) return null;
+            if (!TryParseGithubUrl(candidate, out var owner, out var repo)) return null;
+
+            var version = TryGetGitVersion(dir) ?? "";
+            return new DirectHit(owner, repo, version, "本地 Git 仓库 origin");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? TryGetGitVersion(string dir)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("git", "describe --tags --abbrev=0")
+            {
+                WorkingDirectory = dir,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var process = Process.Start(psi);
+            if (process is null) return null;
+            var outputTask = process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(4000))
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+            var output = outputTask.GetAwaiter().GetResult().Trim();
+            return process.ExitCode == 0 && output.Length > 0 ? output : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static DirectHit? TryFindReadmeGithubRepo(string dir, string appName, CancellationToken ct)
+    {
+        try
+        {
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(dir, "README*", SearchOption.TopDirectoryOnly);
+            }
+            catch
+            {
+                return null;
+            }
+
+            var matches = new List<(string Owner, string Repo)>();
+            var examined = 0;
+            foreach (var file in files)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (++examined > 3) break;
+                var ext = Path.GetExtension(file).ToLowerInvariant();
+                if (ext is not (".md" or ".txt" or ".markdown" or ".rst" or "")) continue;
+
+                string text;
+                try { text = ReadTextLimited(file, MaxReadmeBytes); }
+                catch { continue; }
+
+                foreach (Match m in GitHubUrlRegex.Matches(text))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!TryParseGithubUrl($"https://github.com/{m.Groups[1].Value}/{m.Groups[2].Value}", out var o, out var r))
+                        continue;
+                    if (!matches.Contains((o, r))) matches.Add((o, r));
+                    if (matches.Count >= 12) break;
+                }
+                if (matches.Count > 0) break;
+            }
+
+            if (matches.Count == 0) return null;
+            var target = NormalizeName(appName.Length > 0 ? appName : Path.GetFileName(dir));
+            var best = matches[0];
+            if (target.Length >= 2)
+            {
+                foreach (var m in matches)
+                {
+                    if (NormalizeName(m.Repo) == target || NormalizeName(m.Owner) == target)
+                    {
+                        best = m;
+                        break;
+                    }
+                }
+            }
+            return new DirectHit(best.Owner, best.Repo, "", "README 中的 GitHub 链接");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ── 可执行文件版本信息 ───────────────────────────────────────────
+
+    private static ExeInfo? TryReadExeFromDirectory(string dir, int maxDepth, CancellationToken ct)
+    {
+        var exes = new List<string>();
+        try
+        {
+            CollectExeFiles(dir, maxDepth, exes, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+        if (exes.Count == 0) return null;
+
+        var dirKey = NormalizeName(Path.GetFileName(dir));
+        var ordered = exes
+            .OrderBy(e => NormalizeName(Path.GetFileNameWithoutExtension(e)) == dirKey ? 0 : 1)
+            .ThenBy(e => GetRelativeDepth(dir, e))
+            .Take(6);
+
+        foreach (var exe in ordered)
+        {
+            ct.ThrowIfCancellationRequested();
+            var info = TryReadExeInfo(exe);
+            if (info is not null) return info;
+        }
+        return null;
+    }
+
+    private static ExeInfo? ReadTopLevelExe(string dir, CancellationToken ct)
+    {
+        try
+        {
+            var files = Directory.GetFiles(dir, "*.exe", SearchOption.TopDirectoryOnly);
+            var dirKey = NormalizeName(Path.GetFileName(dir));
+            var ordered = files
+                .OrderBy(f => NormalizeName(Path.GetFileNameWithoutExtension(f)) == dirKey ? 0 : 1)
+                .Take(4);
+            foreach (var file in ordered)
+            {
+                ct.ThrowIfCancellationRequested();
+                var info = TryReadExeInfo(file);
+                if (info is not null) return info;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static void CollectExeFiles(string dir, int remainingDepth, List<string> output, CancellationToken ct)
+    {
+        if (remainingDepth < 0 || output.Count >= 16) return;
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(dir, "*.exe", SearchOption.TopDirectoryOnly))
+            {
+                if (output.Count >= 16) return;
+                output.Add(file);
+            }
+        }
+        catch
+        {
+            return;
+        }
+        if (remainingDepth == 0) return;
+
+        string[] children;
+        try
+        {
+            children = Directory.GetDirectories(dir);
+        }
+        catch
+        {
+            return;
+        }
+        foreach (var child in children)
+        {
+            if (output.Count >= 16) return;
+            var name = Path.GetFileName(child);
+            if (IsSkippedDirectory(name) || name.Equals("resources", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("locales", StringComparison.OrdinalIgnoreCase))
+                continue;
+            try
+            {
+                if ((File.GetAttributes(child) & (FileAttributes.ReparsePoint | FileAttributes.Hidden)) != 0) continue;
+            }
+            catch
+            {
+                continue;
+            }
+            CollectExeFiles(child, remainingDepth - 1, output, ct);
+        }
+    }
+
+    private static ExeInfo? TryReadExeInfo(string exePath)
+    {
+        var baseName = Path.GetFileNameWithoutExtension(exePath);
+        if (baseName.Length == 0 || ExeNoiseNames.Contains(baseName)) return null;
+        try
+        {
+            var vi = FileVersionInfo.GetVersionInfo(exePath);
+            var company = (vi.CompanyName ?? "").Trim();
+            if (company.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase) ||
+                company.StartsWith("Windows", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var product = (vi.ProductName ?? "").Trim();
+            var desc = (vi.FileDescription ?? "").Trim();
+            var name = !string.IsNullOrWhiteSpace(product) ? product
+                : !string.IsNullOrWhiteSpace(desc) ? desc
+                : baseName;
+            if (IsExcludedName(name, company)) name = baseName;
+            var version = CleanVersion(vi.ProductVersion);
+            if (version.Length == 0) version = CleanVersion(vi.FileVersion);
+            if (string.IsNullOrWhiteSpace(name) && version.Length == 0) return null;
+            return new ExeInfo(CleanDisplayName(name), version);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int GetRelativeDepth(string root, string file)
+    {
+        try
+        {
+            var rel = Path.GetRelativePath(root, Path.GetDirectoryName(file) ?? root);
+            return rel is "." or "" ? 0 : rel.Count(c => c == Path.DirectorySeparatorChar || c == Path.AltDirectorySeparatorChar) + 1;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    // ── 名称 / URL / 版本 辅助 ───────────────────────────────────────
+
+    private static bool TryParseGithubUrl(string? text, out string owner, out string repo)
+    {
+        owner = "";
+        repo = "";
+        if (string.IsNullOrWhiteSpace(text) || !text.Contains("github.com", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var match = GitHubUrlRegex.Match(text);
+        if (!match.Success) return false;
+        var o = match.Groups[1].Value;
+        var r = match.Groups[2].Value;
+        if (ReservedOwners.Contains(o) || ReservedRepos.Contains(r)) return false;
+        return GitHubService.TryParseRepo($"{o}/{r}", out owner, out repo);
+    }
+
+    private static bool IsExcludedName(string name, string? publisher)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return true;
+        var trimmed = name.Trim();
+        if (trimmed.StartsWith('{') || KbNameRegex.IsMatch(trimmed)) return true;
+        if (!string.IsNullOrWhiteSpace(publisher))
+        {
+            foreach (var prefix in ExcludedPublisherPrefixes)
+            {
+                if (publisher.Trim().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        }
+        foreach (var keyword in ExcludedNameKeywords)
+        {
+            if (trimmed.Contains(keyword, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    private static bool IsNameMatch(string owner, string repo, string name)
+    {
+        var target = NormalizeName(name);
+        return target.Length >= 2 && (NormalizeName(repo) == target || NormalizeName(owner) == target);
+    }
+
+    private static string NormalizeName(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var text = value.ToLowerInvariant();
+        text = VersionNumberRegex.Replace(text, " ");
+        var tokens = Regex.Split(text, @"[^a-z0-9]+");
+        var sb = new StringBuilder();
+        foreach (var token in tokens)
+        {
+            if (token.Length == 0 || NameStopWords.Contains(token)) continue;
+            if (token.Length >= 6 && token.All(char.IsDigit)) continue;
+            sb.Append(token);
+        }
+        return sb.ToString();
+    }
+
+    private static string CleanDisplayName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "";
+        var s = Regex.Replace(name.Trim(), @"\s+", " ");
+        if (s.Length > 80) s = s[..80].Trim();
+        return s;
+    }
+
+    private static string CleanVersion(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var v = value.Trim();
+        var match = VersionRegex.Match(v);
+        if (!match.Success) return "";
+        var prefix = v.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? "v" : "";
+        var result = prefix + match.Value;
+        return VersionComparer.IsValid(result) ? result : "";
+    }
+
+    private static string NormalizeDirectory(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        var p = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+        try
+        {
+            if (File.Exists(p)) p = Path.GetDirectoryName(p) ?? p;
+            if (Directory.Exists(p)) return p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+        }
+        return "";
+    }
+
+    private static void AddIfExists(List<string> list, string? path)
+    {
+        if (!string.IsNullOrWhiteSpace(path) && Directory.Exists(path)) list.Add(path);
+    }
+
+    private static bool IsSkippedDirectory(string name) =>
+        name.Length == 0 || name.StartsWith('.') || SkippedDirectories.Contains(name);
+
+    private static string ReadTextLimited(string path, int maxBytes)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var length = (int)Math.Min(fs.Length, maxBytes);
+        var buffer = new byte[length];
+        var read = 0;
+        while (read < length)
+        {
+            var n = fs.Read(buffer, read, length - read);
+            if (n <= 0) break;
+            read += n;
+        }
+        return Encoding.UTF8.GetString(buffer, 0, read);
+    }
+}
