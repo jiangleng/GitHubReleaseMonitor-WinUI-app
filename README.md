@@ -18,7 +18,7 @@
 | 复制全部下载链接 | 工具栏按钮，复制所有附件链接（每行一个） |
 | 更新说明（Markdown 渲染） | 自研 `MarkdownTextBlock`（标题/段落/粗斜体/行内代码/链接/代码块/引用/列表/分割线/表格） |
 | 立即检查更新 / 检查选中项目 / 添加 / 编辑 / 删除 / 设置 | 工具栏按钮 + 「文件」菜单 + 快捷键（F5 / Ctrl+N / F2 / Delete） |
-| 设置：GitHub Token、自动检查间隔、启动检查、本地版本同步、关闭按钮行为 | `SettingsDialog`（Token、间隔分钟、启动开关、「检查时同步本机已安装版本」开关、「关闭主窗口（X）时」下拉框：每次询问 / 最小化到系统托盘 / 直接退出程序）；默认间隔 60 分钟（约每小时），旧版默认 30 分钟配置自动迁移为 60 分钟且写入 `SettingsVersion = 2` |
+| 设置：GitHub Token、自动检查间隔、启动检查、本地版本同步、关闭按钮行为、下载与通知 | `SettingsDialog`（Token、间隔分钟、启动开关、「检查时同步本机已安装版本」开关、「关闭主窗口（X）时」下拉框：每次询问 / 最小化到系统托盘 / 直接退出程序、「发现新版本后自动下载推荐附件 / 安装包下载完成后自动打开 / 最大同时下载数（1–5）」以及通知中心四类开关：新版本、下载完成、下载失败、检查失败；另有「托盘气泡提醒」开关）；默认间隔 60 分钟（约每小时），旧版默认 30 分钟配置自动迁移为 60 分钟；设置结构版本为 `SettingsVersion = 5` |
 | 应用图标、最小化到托盘、更新提醒（新增） | 生成 `Assets/app.ico` 作为窗口/任务栏/可执行文件/托盘图标；最小化按钮隐藏主窗口到右下角托盘（`TrayIconService`，原生 `Shell_NotifyIconW`，无第三方库），托盘左键/双击恢复、右键菜单「显示主窗口 / 立即检查更新 / 退出」；自动检查发现未确认的新版本时弹出托盘气泡提醒，点击气泡打开确认对话框（「确认 / 稍后提醒」），点击「确认」后按「项目 + 版本」记录到 `AcknowledgedUpdates` 不再提示，点「稍后提醒」或未确认则下次自动检查继续提醒 |
 | 状态栏「发现新版本: FilmCraft v0.21.1, 检查时间: 16:29」 | 底部状态栏 `StatusText` + 检查中 `ProgressRing` |
 | 版本比较判断是否有新版本 | `VersionComparer`：SemVer（v 前缀、预发布标识 `-beta.1`、构建元数据 `+build`、缺省段补齐） |
@@ -28,6 +28,8 @@
 | 忽略指定版本（新增） | 详情页「忽略此版本」：不再把该 Release 作为更新/提醒（列表状态灰色「已忽略此版本」），项目发布新 Tag 后自动恢复提示；可随时「恢复此版本提醒」，忽略记录保存在 `ProjectConfig.IgnoredVersion` |
 | GitHub 访问与稳定性（新增） | 设置中可自定义 GitHub API 地址（默认 `https://api.github.com`，支持反向代理/镜像）；检查与搜索遇到 408/429/5xx、超时或网络异常自动重试最多 3 次并遵守 `Retry-After`；附件下载支持 GitHub `digest` SHA-256 校验，不一致时删除临时文件并报错 |
 | 系统集成与发布（新增） | 单实例运行（再次启动时恢复已有窗口）；「登录 Windows 后自动启动」（HKCU Run）与「启动后最小化到系统托盘」；`scripts/release.ps1` 一键发布自包含压缩包及 `.sha256` |
+| 安装包一键处理与下载队列（新增） | 附件卡片显示「排队中 / 下载中（进度条）/ 已下载」；同时下载数由 `MaxConcurrentDownloads` 控制（默认 2，超出排队等待），支持取消（含排队中取消）与停止后重新下载；`ReleaseAsset` 状态机 `MarkQueued/BeginDownload/ReportDownloadProgress/CompleteDownload/CancelDownload` 驱动界面。下载完成的 `.exe/.msi/.msix` 显示「打开安装包」按钮可一键启动；设置可开启「发现新版本后自动下载推荐附件」与「安装包下载完成后自动打开」（自动打开仅对安装包后缀生效，失败时写通知提示） |
+| 通知中心与提醒体验（新增） | 工具栏「通知」按钮显示未读数（如 `通知 (5)`），菜单「帮助 → 通知中心」打开 `NotificationsDialog`：查看历史、单条未读圆点、按项目「查看项目」跳转并自动标记已读、全部标为已读、清空记录；通知类型含「发现新版本 / 下载完成 / 下载失败 / 检查失败 / 提示」，各类型可在设置中分别开关或彻底关闭；历史持久化于 `notifications.json`（最多 100 条，最新在前），更新提醒按 `update:仓库@Tag` 去重，检查失败按天+仓库+错误去重；确认新版本时对应通知自动标为已读 |
 
 ## 技术栈
 
@@ -35,7 +37,7 @@
 - **运行时**：.NET 8（`net8.0-windows10.0.19041.0`，最低系统 Windows 10 1809 / build 17763）。
 - **MVVM**：`CommunityToolkit.Mvvm 8.4.2`（`[ObservableProperty]` 源生成）。
 - **网络**：`HttpClient` + `SocketsHttpHandler`（自动解压、连接池复用），GitHub REST API `2022-11-28`。
-- **持久化**：`System.Text.Json`，写入 `%LocalAppData%\GitHubReleaseMonitor\`（`projects.json`、`settings.json`）。
+- **持久化**：`System.Text.Json`，写入 `%LocalAppData%\GitHubReleaseMonitor\`（`projects.json`、`settings.json`、`notifications.json`、`translation-cache.json`、`local-scan-cache.json`）。
 - **托盘与通知**：纯 Win32 P/Invoke（`Shell_NotifyIconW` / 隐藏消息窗口 / `SetWindowSubclass` 拦截最小化），不引入第三方托盘库；应用图标 `Assets/app.ico` 同时配置为 `ApplicationIcon` 并复制到输出目录。
 
 ## 项目结构
@@ -50,11 +52,15 @@ src/GitHubReleaseMonitor/
 │  ├─ ReleaseModels.cs           # ReleaseAsset（含下载状态）、ReleaseSnapshot、Pre-release 标记
 │  ├─ ProjectConfig.cs           # 监控项目配置（仓库、当前版本、IncludePrerelease、ETag、缓存 Release）
 │  ├─ ScanModels.cs              # 扫描选项、扫描结果与候选项目（ScanCandidate）
-│  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查 / AI 翻译配置 / 已确认提醒（SettingsVersion=2）
+│  ├─ NotificationModels.cs      # 本机通知记录 AppNotification 与 NotificationKinds（UpdateAvailable/DownloadCompleted/DownloadFailed/CheckFailed/Info）
+│  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查 / AI 翻译配置 / 已确认提醒 / 下载与通知开关（SettingsVersion=5）
 ├─ Services/
 │  ├─ GitHubService.cs           # GitHub Releases API + 仓库搜索 API、错误映射、owner/repo 解析
 │  ├─ AiTranslationService.cs    # OpenAI 兼容 Chat Completions 翻译：SSE 流式、长文分段并行（最多 3 并发）、连接测试、错误映射
-│  ├─ TranslationCacheStore.cs   # AI 译文本地缓存（项目 + 版本 + 目标语言 + 原文哈希）
+│  ├─ TranslationCacheStore.cs   # AI 译文本地缓存（项目 + 版本 + 目标语言 + 原文哈希 + 配置指纹）
+│  ├─ NotificationStore.cs       # notifications.json 读写（倒序、上限 100、损坏备份）
+│  ├─ AssetRecommender.cs        # 从 Release 附件中挑选最匹配 Windows 的安装包
+│  ├─ StartupManager.cs          # 开机自启 HKCU Run 写入/删除
 │  ├─ TrayIconService.cs         # Win32 托盘图标与气泡通知（Shell_NotifyIconW、隐藏消息窗口、右键菜单、TaskbarCreated）
 │  ├─ AppLog.cs                  # 本地调试日志（logs\app-yyyyMMdd.log，滚动清理 30 天）
 │  ├─ LocalSoftwareScanner.cs    # 本地软件扫描：注册表/目录/Git/Electron/包信息/README + GitHub 搜索匹配
@@ -70,6 +76,7 @@ src/GitHubReleaseMonitor/
    ├─ ProjectEditDialog.cs       # 添加/编辑项目（仓库格式解析、重复校验、版本校验）
    ├─ SettingsDialog.cs          # 设置
    ├─ AiSettingsDialog.cs        # AI 模型配置（预设/BaseUrl/Key/模型/语言/连接测试）
+   ├─ NotificationsDialog.cs     # 通知中心（历史、未读、查看项目、全部已读、清空）
    ├─ ScanOptionsDialog.cs       # 扫描来源/自定义目录/递归深度/GitHub 搜索选项
    └─ ScanResultsDialog.cs       # 扫描候选列表（名称对应仓库可编辑、置信度、本地版本），勾选导入
 ```
@@ -203,7 +210,19 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - **GitHub 限流显示**：`GitHubService` 记录响应头 `X-RateLimit-Limit/Remaining/Reset`（`GitHubRateLimit`），状态栏显示「GitHub API 配额: remaining/limit，HH:mm 重置」，并按 `Retry-After`/重置时间退避。
 - **通知目标**：托盘气泡里的待确认列表记忆首个待确认项目 ID，点击气泡后自动选中该项目，便于直接处理。
 - **AI 术语表与配置指纹**：`AppSettings.AiGlossary`（术语/专名对照，附在系统提示词）；翻译缓存条目额外保存 `ConfigFingerprint`（BaseUrl、Model、目标语言、自定义提示、术语表的 SHA-256，**不含 API Key**）；修改任意翻译配置后旧缓存自动失效。目标语言改为可编辑下拉框（内置常用语言，也可手动输入 BCP-47/自定义名称）。
-- **设置迁移**：`AppSettings.SettingsVersion = 4`，`Stores` 在加载旧配置时规范化（补默认值/限制并发数/清理无效 API 地址）；保存为原子替换并做运行期字段校验。
+- **设置迁移**：`AppSettings.SettingsVersion = 5`，`Stores` 在加载旧配置时规范化（补默认值/限制并发数/清理无效 API 地址/迁移下载与通知默认值）；保存为原子替换并做运行期字段校验。
+
+### 15. 安装包一键处理与通知中心（本轮新增）
+
+- **下载队列与并发上限**：`MainWindow.StartAssetDownloadAsync` 统一处理手动下载与自动下载；用 `_downloadCancellations` 字典 + 可重建的 `SemaphoreSlim _downloadSlots` 控制并发（默认 2，设置 1–5）。入队先调用 `ReleaseAsset.MarkQueued()`（界面显示“排队中…”），拿到槽位后 `BeginDownload()`；完成 `CompleteDownload(path)`、失败/取消 `CancelDownload()` 并清理 `.part`；排队中取消同样生效。设置保存后若当前无下载任务会立即重建并发槽。
+- **安装包按钮**：`ReleaseAsset.IsInstallerFile` 按 `.exe/.msi/.msix` 识别；下载完成后 `CanOpenInstaller`/`OpenInstallerVisibility` 控制附件行「打开安装包」按钮。`MainWindow.LaunchInstallerAsync` 用 `UseShellExecute=true` 打开文件，失败时弹窗（自动路径改为写通知）。
+- **自动下载与自动打开**：检查后的统一后处理 `MaybeAutoDownloadRecommendedAssetsAsync` 在设置开启时遍历有更新的项目，使用 `AssetRecommender` 的推荐附件并调用 `StartAssetDownloadAsync`；下载完成若开启 `AutoOpenInstallerAfterDownload` 且是安装包则直接启动（失败写一条 `Info` 通知）。自动下载不阻塞检查结果与通知写入。
+- **通知存储**：`NotificationStore` 读写 `%LocalAppData%\GitHubReleaseMonitor\notifications.json`，保存时按 `CreatedAt` 倒序截断到 100 条，原子写入，损坏文件改名 `.broken.<时间>`；`AppNotification` 仅序列化数据字段（显示辅助属性 `[JsonIgnore]`）。
+- **通知写入与去重**：`MainViewModel.AddNotificationAsync` 根据 `NotificationKinds` 检查设置开关、按 `DedupKey` 去重后插到最前、更新 `UnreadNotificationCount` 与 `HasNotifications` 并落盘；新版本通知 `DedupKey=update:仓库小写@Tag`，检查失败通知按「日期 + 各失败仓库与错误」生成；`MarkNotificationReadAsync`/`MarkAllNotificationsReadAsync`/`ClearNotificationsAsync` 同步持久化并写日志。
+- **通知中心**：`NotificationsDialog` 列出当前内存中的通知（最新在上），未读项显示圆点；每条带 `ProjectId` 的通知提供「查看项目」按钮，点击后关闭对话框并回调主窗口：标记该通知已读、恢复主窗口、选中对应项目（`SelectProjectById`）；没有 `ProjectId` 的全局通知不显示该按钮。底部/顶部按钮支持「全部标为已读」与「清空记录」。
+- **确认新版本联动**：`TryShowPendingUpdateConfirmationAsync` 在用户点「确认」并保存 `AcknowledgedUpdates` 后调用 `MarkUpdateNotificationsReadAsync`，将该批 `update:仓库@Tag` 对应的通知全部标为已读。
+- **托盘气泡开关**：`EnableTrayBalloonAlerts` 关闭时不再调用托盘气泡，只在日志和通知中心记录；托盘气泡点击仍恢复窗口并打开更新确认对话框。
+- **设置界面**：`SettingsDialog` 新增「下载与安装包」区（自动下载推荐附件、下载后自动打开、最大并发）与「通知」区（托盘气泡提醒、四类通知中心开关）；保存时写回 `AppSettings` 并立即应用下载并发槽。`SettingsVersion` 保持 5。
 
 ## 构建与运行
 
@@ -233,20 +252,22 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
 5. 附件卡片中点击「下载」可一键下载该文件到 `下载\GitHubReleaseMonitor\<owner>_<repo>\<tag>\`，下载中可查看进度或取消，完成后点击「打开位置」在资源管理器中定位；「复制」仍复制附件链接；详情页「打开Release发布页面」在浏览器打开 Release 页面。
 6. 预发布版本：项目默认只监控正式版；在「编辑项目」中打开「包含预发布版本 (Pre-release)」后，检查更新会把预发布版作为最新版提示（列表显示「Pre」徽章）。“扫描本地软件”与“扫描结果”对话框中的同名开关会作为导入项目的默认值。
 7. 「设置」中可填 Token（可选）、自动检查间隔（分钟，0 关闭，默认 60 即每小时）、启动时检查开关。
-8. 托盘与提醒：点击窗口最小化按钮将隐藏到右下角托盘，托盘图标左键/双击恢复、右键可「立即检查更新」或「退出」；首次点击窗口关闭按钮（X）会询问「最小化到系统托盘」还是「退出程序」并记住选择，可在「设置 → 关闭主窗口（X）时」中修改为「每次关闭时询问 / 最小化到系统托盘 / 直接退出程序」。自动检查（含启动检查）发现未确认的新版本时弹出右下角气泡，点击气泡自动选中首个待确认项目并打开确认列表，点「确认」后这些版本不再提示（记录到 `settings.json` 的 `AcknowledgedUpdates`），点「稍后提醒」则下次检查继续提示。
+8. 托盘与提醒：点击窗口最小化按钮将隐藏到右下角托盘，托盘图标左键/双击恢复、右键可「立即检查更新」或「退出」；首次点击窗口关闭按钮（X）会询问「最小化到系统托盘」还是「退出程序」并记住选择，可在「设置 → 关闭主窗口（X）时」中修改。自动检查（含启动检查）发现未确认的新版本时：若开启「托盘气泡提醒」会弹出右下角气泡，点击气泡自动选中首个待确认项目并打开确认列表；无论气泡是否开启，新版本都会写入「通知中心」（工具栏通知按钮显示未读数），点「确认」后这些版本不再提示（记录到 `settings.json` 的 `AcknowledgedUpdates`）且对应通知自动标为已读，点「稍后提醒」则下次检查继续提示。
 9. AI 翻译：点击工具栏「AI 模型」（或菜单「AI → AI 模型配置...」），选择服务预设或自定义 Base URL，填入 API Key，点击模型名称旁「获取模型列表」检测接口支持的模型并选择（也可手动填写），再点「测试连接」确认可用后保存。可填写自定义提示词与术语表（如 `API=接口`，每行一条）并编辑目标语言。在详情页更新说明标题右侧点击「AI 翻译」，翻译完成后可点「查看原文 / 查看译文」切换；配置未完成时点击翻译会先引导打开配置对话框。
 10. 搜索筛选：左侧顶部搜索框可按项目名、仓库名、当前版本、最新版本、状态实时过滤；右侧下拉可按「全部项目 / 有新版本 / 已忽略版本 / 检查失败 / 已是最新版本」筛选，无结果时点击「清除」恢复全部。状态栏右侧实时显示 GitHub API 配额与重置时间（需仓库检查返回限流响应头）。
-11. 推荐附件：「下载文件」上方自动展示「推荐附件（自动匹配 Windows x64）」及「下载推荐附件」按钮（.msi/.exe/.zip 优先，x64/amd64 权重最高，不推荐 macOS/Linux/APK 附件）；下载过程与普通附件一致，可查看进度、取消和打开位置。
+11. 推荐附件与安装包：「下载文件」上方自动展示「推荐附件（自动匹配 Windows x64）」及「下载推荐附件」按钮（.msi/.exe/.zip 优先，x64/amd64 权重最高，不推荐 macOS/Linux/APK 附件）；点击附件行「下载」或「下载推荐附件」都会进入下载队列（显示排队中/进度百分比，可取消），同时下载数超过「设置 → 最大同时下载数（1–5）」时其余排队等待。下载完成的 `.exe/.msi/.msix` 会显示「打开安装包」按钮可一键启动；其他文件可点击「打开位置」定位。
 12. 翻译缓存：译文按「仓库 + Release + 目标语言 + 翻译配置指纹」缓存到本地，修改 Base URL、模型、目标语言、提示词或术语表后旧译文自动失效；点击「AI 工具 → 清空翻译缓存」可手动重置。
+13. 通知中心：工具栏右侧「通知」按钮（未读时显示数量）或菜单「帮助 → 通知中心」打开通知历史；每条带项目按钮的通知可点「查看项目」立即选中该项目并标为已读；支持「全部标为已读」与「清空记录」。通知历史保存在本机 `notifications.json` 中（最多 100 条）。
+14. 自动下载推荐附件：在「设置 → 下载与安装包」中开启「发现新版本后自动下载推荐附件」后，每次检查（含自动检查）发现未处理的新版本时，会按推荐附件规则下载 Windows 安装包；若同时开启「安装包下载完成后自动打开」，下载完成并通过 SHA-256 校验后会直接启动安装包（不会自动安装）。设置区还可分别关闭「托盘气泡提醒」及四类通知中心消息（新版本 / 下载完成 / 下载失败 / 检查失败）。
 
 ## 已知限制与可扩展方向
 
 - **主题**：自定义静态画刷（状态色、代码块灰底）按浅色主题调校；若需要完整深色模式，可把 `MarkdownTextBlock` 的静态画刷与状态色改为 `ThemeResource`/`ThemeDictionaries` 资源。
-- **托盘/通知**：当前由原生 `TrayIconService` + 托盘气泡实现；如需更丰富的通知中心历史/操作按钮，可再接 `Microsoft.Windows.AppNotifications`。气泡是否显示及展示时长受 Windows 通知设置/专注助手影响。
+- **托盘/通知**：托盘气泡仍由原生 `TrayIconService` 实现，是否显示及展示时长受 Windows 通知设置/专注助手影响；本应用的通知中心为应用内历史面板（最多 100 条），并未接入 Windows 系统通知中心（Action Center）。
 - **系统代理**：`SocketsHttpHandler` 默认使用系统代理；如需 PAC/自定义代理，可在 `GitHubService.CreateDefaultClient` 配置 `Proxy`。
 - **列表拖拽排序 / 分栏宽度拖拽**：可加 `GridSplitter`（CommunityToolkit Labs）与拖拽排序。
 - **私有仓库**：已支持 Token 与自定义 GitHub API 地址（可指向 GitHub Enterprise/代理）；私有仓库附件的 `browser_download_url` 下载可能因鉴权失败，此时请使用「打开Release发布页面」在浏览器中下载。
-- **下载续传 / 校验和**：已支持 GitHub API 提供的 `digest`（SHA-256）校验；仍不支持断点续传和独立签名校验，大文件下载中断后需重新开始。
+- **下载续传 / 校验和**：已支持 GitHub API 提供的 `digest`（SHA-256）校验；仍不支持断点续传和独立签名校验，大文件下载中断后需重新开始；下载队列为内存态，应用退出时未完成任务不会自动恢复。
 - **AI 配置存储**：API Key 为明文保存在本机 `settings.json`；译文缓存保存在 `translation-cache.json`（含 500 条上限、原文哈希与配置指纹校验，配置指纹不含 API Key），清理该文件或点击「清空翻译缓存」即可重置；运行日志位于 `logs\` 目录。
 
 ## 验证记录
@@ -268,3 +289,8 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
 - 本轮新增（本地版本同步完善）：构建通过（0 错误 0 警告）。启动应用后日志显示 `本地版本检测: 扫描 5 个项目，缓存命中 0 项，匹配 9 项` 并生成 `local-scan-cache.json`；`projects.json` 已持久化 `LocalDetectedVersion`、`LocalVersionEvidence`、`LocalVersionCheckedAt` 与 `LocalSourcePath`；UI Automation 读取详情区显示「本机版本: 1.9.12（检测于 …）」「本地位置: 未识别」「识别依据: 注册表 URLInfoAbout 指向 GitHub」。随后触发「立即检查更新」日志显示 `本地版本检测: 全部来自本地路径或缓存（缓存命中 5 项）`，无新增全盘扫描；点击「重新扫描本地版本」日志显示 `本地版本检测: 扫描 1 个项目，缓存命中 0 项，匹配 1 项`，验证手动强制重扫生效。
 
 - 本轮新增（更新筛选与通知目标、推荐附件、GitHub 条件请求与限流、AI 术语表/配置指纹与目标语言编辑）：构建通过（0 错误 0 警告）。UI Automation 实测：状态栏显示 `GitHub API 配额: 4945/5000，15:22 重置`；9 个项目均已写入 `ETag` 与 `LastModified` 到 `projects.json`；搜索 `DBeaver` 实时过滤为 1 项，搜索无匹配显示空状态与「清除」按钮，点击「清除」恢复 9 项；筛选「已忽略版本」为空后清除恢复；选中 Cherry Studio 显示推荐附件文本 `推荐附件（自动匹配 Windows x64）: Cherry-Studio-2.2.11-win-x64-setup.exe` 与「下载推荐附件」按钮。临时测试程序（已删除）验证：API Key 不影响配置指纹，术语表/自定义提示词/目标语言变更会改变指纹；缓存同配置命中、不同指纹/语言/原文失效、落盘重载命中且 JSON 不含 Key；`AssetRecommender` 在混合附件中选中 Windows x64 `.msi`，且不推荐 Linux/macOS/APK；TCP mock SSE 服务验证请求 `stream:true`、模型/自定义提示/术语表实际进入请求体、不含 API Key、流式 delta 合并为完整译文并触发 partial 进度。真实 GitHub 限流响应头与 304 条件请求需在有配额环境长时间观察日志确认。
+- 本轮新增（安装包一键处理、下载队列、通知中心）：构建通过（0 错误 0 警告）。
+  - 纯逻辑测试（临时 Harness，已删除）：验证安装包后缀识别、`MarkQueued/BeginDownload/ReportDownloadProgress/CompleteDownload/CancelDownload` 状态切换、推荐附件优先安装包与 x64、设置 v3→v5 迁移（30→60、最大并发默认 2、新开关默认值）、`AppSettings.Clone` 独立性、通知最多 100 条/按时间倒序/损坏文件备份、`[JsonIgnore]` 显示属性不序列化；全部 PASS。
+  - UI Automation 实测：工具栏通知按钮名称随未读数变为 `通知 (5)` / `通知 (4)` / `通知`；通知中心标题「通知中心」、说明「共 5 条通知，其中未读 5 条…」、5 行通知与 5 个「查看项目」、按钮「全部标为已读 / 清空记录 / 关闭」；点击「查看项目」后日志记录 `通知已标为已读: 发现新版本：CC Switch v4.0.60, 未读=4` 与 `从通知中心查看项目: projectId=...`；点击「全部标为已读」后日志 `全部通知标为已读: 数量=4`，`notifications.json` 未读 0；`通知` 按钮在无未读时不再显示数字。
+  - mock GitHub API 集成测试（3 个本地测试项目，约 2MB 填充的安装包文件 + 慢速流 + sha256 digest，已清理）：`GitHubApiBaseUrl` 指向本地服务，开启自动下载推荐附件与下载后自动打开、最大并发 2；日志显示 3 条 `UpdateAvailable` 通知写入，`自动下载推荐附件: 项目数=3, 并发上限=2`；服务端实测 `test_app1` 与 `test_app2` 同时开始下载、`test_app3` 在二者完成后才开始（排队确认），3 个 `.exe` 均通过 SHA-256 校验并写入 `DownloadCompleted` 通知、自动启动标记程序（`marker.txt` 3 条记录），`notifications.json` 含 3 条 UpdateAvailable + 3 条 DownloadCompleted + 1 条先前的 CheckFailed；mock 返回错误格式时也正确生成检查失败通知。
+  - 说明：托盘气泡与通知中心的视觉布局经 UIA/日志验证，真实鼠标点击与系统提示音需桌面目视确认；测试后临时 mock 服务、测试下载文件与测试数据均已清理，真实用户配置已恢复。
