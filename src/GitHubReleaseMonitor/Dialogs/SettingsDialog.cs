@@ -12,6 +12,9 @@ public sealed class SettingsDialog : ContentDialog
     private static readonly SolidColorBrush HintBrush = new(Color.FromArgb(255, 96, 94, 92));
 
     private readonly TextBox _tokenBox;
+    private readonly TextBox _apiBaseBox;
+    private readonly ToggleSwitch _windowsStartupSwitch;
+    private readonly ToggleSwitch _startMinimizedSwitch;
     private readonly NumberBox _intervalBox;
     private readonly ToggleSwitch _startupSwitch;
     private readonly ToggleSwitch _syncLocalSwitch;
@@ -34,6 +37,29 @@ public sealed class SettingsDialog : ContentDialog
             PlaceholderText = "可选：GitHub Personal Access Token",
             Text = current.GitHubToken,
             AcceptsReturn = false,
+        };
+
+        _apiBaseBox = new TextBox
+        {
+            PlaceholderText = "https://api.github.com",
+            Text = string.IsNullOrWhiteSpace(current.GitHubApiBaseUrl) ? "https://api.github.com" : current.GitHubApiBaseUrl,
+            AcceptsReturn = false,
+        };
+
+        _windowsStartupSwitch = new ToggleSwitch
+        {
+            Header = "登录 Windows 后自动启动",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.StartWithWindows,
+        };
+
+        _startMinimizedSwitch = new ToggleSwitch
+        {
+            Header = "启动后最小化到系统托盘",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.StartMinimizedToTray,
         };
 
         _intervalBox = new NumberBox
@@ -85,8 +111,18 @@ public sealed class SettingsDialog : ContentDialog
             TextWrapping = TextWrapping.Wrap,
         });
 
+        panel.Children.Add(Labeled(label: "GitHub API 地址（默认 https://api.github.com，可填镜像/反向代理）", child: _apiBaseBox));
         panel.Children.Add(Labeled(label: "自动检查间隔（分钟，0 = 关闭自动检查；默认 60 即每小时）", child: _intervalBox));
         panel.Children.Add(_startupSwitch);
+        panel.Children.Add(_windowsStartupSwitch);
+        panel.Children.Add(_startMinimizedSwitch);
+        panel.Children.Add(new TextBlock
+        {
+            Text = "“登录 Windows 后自动启动”写入当前用户启动项；配合托盘最小化可实现开机静默检查。",
+            FontSize = 11,
+            Foreground = HintBrush,
+            TextWrapping = TextWrapping.Wrap,
+        });
 
         panel.Children.Add(_syncLocalSwitch);
         panel.Children.Add(new TextBlock
@@ -114,7 +150,12 @@ public sealed class SettingsDialog : ContentDialog
             TextWrapping = TextWrapping.Wrap,
         });
 
-        Content = panel;
+        Content = new ScrollViewer
+        {
+            Content = panel,
+            MaxHeight = 640,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
 
         PrimaryButtonClick += OnPrimaryButtonClick;
     }
@@ -127,6 +168,11 @@ public sealed class SettingsDialog : ContentDialog
         // 基于原设置克隆，保留 AI 模型配置等本对话框不展示的字段
         var result = _source.Clone();
         result.GitHubToken = _tokenBox.Text.Trim();
+        var apiBase = (_apiBaseBox.Text ?? "").Trim();
+        if (apiBase.Length == 0) apiBase = "https://api.github.com";
+        result.GitHubApiBaseUrl = apiBase;
+        result.StartWithWindows = _windowsStartupSwitch.IsOn;
+        result.StartMinimizedToTray = _startMinimizedSwitch.IsOn;
         result.AutoCheckIntervalMinutes = interval;
         result.CheckOnStartup = _startupSwitch.IsOn;
         result.SyncLocalVersionsOnCheck = _syncLocalSwitch.IsOn;

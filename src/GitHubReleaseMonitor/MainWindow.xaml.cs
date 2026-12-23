@@ -129,6 +129,12 @@ public sealed partial class MainWindow : Window
 
         if (ViewModel.Settings.CheckOnStartup && ViewModel.Projects.Count > 0)
             await NotifyPendingUpdatesAsync();
+
+        if (ViewModel.Settings.StartMinimizedToTray)
+        {
+            AppLog.Info("按设置启动后最小化到系统托盘");
+            DispatcherQueue.TryEnqueue(() => HideToTray());
+        }
     }
 
     private void ResizeToDefault()
@@ -332,6 +338,13 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    /// <summary>当用户再次启动程序时，由单实例监听调用：恢复并前置已有窗口。</summary>
+    public void ActivateFromSecondInstance()
+    {
+        RestoreFromTray();
+        AppLog.Info("已从第二次启动恢复主窗口");
+    }
+
     private void RestoreFromTray()
     {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -503,6 +516,9 @@ public sealed partial class MainWindow : Window
     private async void OnUpdateToLatestClick(object sender, RoutedEventArgs e) => await UpdateSelectedToLatestAsync();
 
     private async void OnSettingsClick(object sender, RoutedEventArgs e) => await OpenSettingsAsync();
+
+    private async void OnToggleIgnoreVersionClick(object sender, RoutedEventArgs e)
+        => await ViewModel.ToggleSelectedIgnoredVersionAsync();
 
     private async void OnAiSettingsClick(object sender, RoutedEventArgs e) => await OpenAiSettingsAsync();
 
@@ -703,23 +719,27 @@ public sealed partial class MainWindow : Window
         await ViewModel.SaveSettingsAsync();
         RestartAutoCheckTimer();
 
+        var startupOk = StartupManager.TryApply(dialog.Result.StartWithWindows, out var startupError);
         var interval = dialog.Result.AutoCheckIntervalMinutes;
-        ViewModel.SetStatus(interval > 0
+        var baseStatus = interval > 0
             ? $"设置已保存，每 {interval} 分钟自动检查一次"
-            : "设置已保存，已关闭自动检查");
+            : "设置已保存，已关闭自动检查";
+        ViewModel.SetStatus(startupOk ? baseStatus : $"{baseStatus}；但开机启动项写入失败：{startupError}");
+        if (!startupOk)
+            await ShowMessageAsync("开机启动设置失败", $"无法更新当前用户启动项：{startupError}");
     }
 
     // ── AI 模型配置与更新说明翻译 ────────────────────────────────
 
     private async Task OpenAiSettingsAsync()
     {
-        var dialog = new AiSettingsDialog(ViewModel.Settings);
+        var dialog = new AiSettingsDialog(ViewModel.Settings, () => ViewModel.ClearTranslationCacheAsync());
         var result = await ShowDialogAsync(dialog);
         if (result != ContentDialogResult.Primary || dialog.Result is null) return;
 
         ViewModel.ApplySettings(dialog.Result);
         await ViewModel.SaveSettingsAsync();
-        AppLog.Info($"AI 配置已保存: 启用={dialog.Result.AiEnabled}, 模型={dialog.Result.AiModel}, BaseUrl={dialog.Result.AiBaseUrl}, 目标语言={AiTranslationService.ResolveTargetLanguage(dialog.Result)}, Key已配置={!string.IsNullOrWhiteSpace(dialog.Result.AiApiKey)}");
+        AppLog.Info($"AI 配置已保存: 启用={dialog.Result.AiEnabled}, 模型={dialog.Result.AiModel}, BaseUrl={dialog.Result.AiBaseUrl}, 目标语言={AiTranslationService.ResolveTargetLanguage(dialog.Result)}, 并发={dialog.Result.AiMaxConcurrency}, 自定义提示词长度={dialog.Result.AiCustomPrompt.Length}, Key已配置={!string.IsNullOrWhiteSpace(dialog.Result.AiApiKey)}");
 
         ViewModel.SetStatus(dialog.Result.AiEnabled
             ? $"AI 模型配置已保存：{dialog.Result.AiModel} @ {dialog.Result.AiBaseUrl}"
@@ -923,7 +943,8 @@ public sealed partial class MainWindow : Window
                 asset.Name,
                 ViewModel.Settings.GitHubToken,
                 progress,
-                cts.Token);
+                cts.Token,
+                expectedSha256: asset.Digest);
 
             if (result.FilePath is not null)
             {

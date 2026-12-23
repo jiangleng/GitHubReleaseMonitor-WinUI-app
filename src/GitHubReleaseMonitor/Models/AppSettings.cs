@@ -5,8 +5,8 @@ namespace GitHubReleaseMonitor.Models;
 /// </summary>
 public sealed class AppSettings
 {
-    /// <summary>当前设置结构版本（v2：自动检查默认 30 → 60 分钟，新增更新提醒确认记录）。</summary>
-    public const int CurrentSettingsVersion = 2;
+    /// <summary>当前设置结构版本（v3：新增 GitHub API 地址、开机启动、AI 并发与自定义提示词）。</summary>
+    public const int CurrentSettingsVersion = 3;
 
     /// <summary>设置结构版本，用于迁移旧默认值。</summary>
     public int SettingsVersion { get; set; }
@@ -48,6 +48,15 @@ public sealed class AppSettings
     /// <summary>可选 GitHub Token（只读公开仓库只需 public_repo 即可；不填则为匿名 60 次/小时）。</summary>
     public string GitHubToken { get; set; } = "";
 
+    /// <summary>GitHub API 地址，默认 https://api.github.com；可改为反向代理/镜像地址。</summary>
+    public string GitHubApiBaseUrl { get; set; } = "https://api.github.com";
+
+    /// <summary>登录 Windows 后自动启动本程序（写入 HKCU Run）。</summary>
+    public bool StartWithWindows { get; set; }
+
+    /// <summary>启动后直接最小化到系统托盘（仍会按设置执行启动检查与提醒）。</summary>
+    public bool StartMinimizedToTray { get; set; }
+
     /// <summary>
     /// 用户已确认的更新提醒：key 为仓库全名（小写 owner/repo），value 为已确认的 Release Tag。
     /// 同一仓库的同一 Tag 确认后不再弹出右下角提醒；发布新 Tag 时仍会提醒。
@@ -70,6 +79,12 @@ public sealed class AppSettings
 
     /// <summary>翻译目标语言。</summary>
     public string AiTargetLanguage { get; set; } = "简体中文";
+
+    /// <summary>并行翻译分段的并发数（1–6，默认 3）。</summary>
+    public int AiMaxConcurrency { get; set; } = 3;
+
+    /// <summary>附加给 AI 的自定义翻译要求（可留空），例如术语表或“保留命令与配置键不译”。</summary>
+    public string AiCustomPrompt { get; set; } = "";
 
     private static string NormalizeRepoKey(string repo) => (repo ?? "").Trim().ToLowerInvariant();
 
@@ -101,6 +116,9 @@ public sealed class AppSettings
         SyncLocalVersionsOnCheck = SyncLocalVersionsOnCheck,
         AutoCheckIntervalMinutes = AutoCheckIntervalMinutes,
         GitHubToken = GitHubToken,
+        GitHubApiBaseUrl = GitHubApiBaseUrl,
+        StartWithWindows = StartWithWindows,
+        StartMinimizedToTray = StartMinimizedToTray,
         AcknowledgedUpdates = AcknowledgedUpdates is null
             ? new(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(AcknowledgedUpdates, StringComparer.OrdinalIgnoreCase),
@@ -109,5 +127,7 @@ public sealed class AppSettings
         AiApiKey = AiApiKey,
         AiModel = AiModel,
         AiTargetLanguage = AiTargetLanguage,
+        AiMaxConcurrency = AiMaxConcurrency,
+        AiCustomPrompt = AiCustomPrompt,
     };
 }

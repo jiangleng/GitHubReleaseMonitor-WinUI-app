@@ -69,6 +69,7 @@ public sealed partial class MainViewModel : ObservableObject
     public async Task InitializeAsync()
     {
         Settings = await _settingsStore.LoadAsync();
+        _localScanner.ApiBaseUrl = Settings.GitHubApiBaseUrl;
 
         var configs = await _projectStore.LoadAsync();
         Projects.Clear();
@@ -91,7 +92,11 @@ public sealed partial class MainViewModel : ObservableObject
             StatusText = $"就绪，共 {Projects.Count} 个项目（已关闭启动时自动检查）";
     }
 
-    public void ApplySettings(AppSettings settings) => Settings = settings;
+    public void ApplySettings(AppSettings settings)
+    {
+        Settings = settings;
+        _localScanner.ApiBaseUrl = settings.GitHubApiBaseUrl;
+    }
 
     /// <summary>AI 模型是否已启用且配置完整。</summary>
     public bool IsAiConfigured =>
@@ -299,6 +304,35 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     public Task SaveSettingsAsync() => _settingsStore.SaveAsync(Settings);
+
+    /// <summary>切换当前选中项目的“忽略此版本 / 恢复提醒”。</summary>
+    public async Task ToggleSelectedIgnoredVersionAsync()
+    {
+        var item = SelectedProject;
+        if (item is null || !item.CanToggleIgnore) return;
+
+        var ignored = item.ToggleIgnoredVersion();
+        var tag = item.LatestRelease?.TagName ?? "";
+        AppLog.Info($"{(ignored ? "忽略版本" : "恢复版本提醒")}: {item.Name} ({item.RepoFullName}) tag={tag}");
+        RefreshSummary();
+        await SaveProjectsAsync();
+        StatusText = ignored
+            ? $"已忽略 {item.Name} 的版本 {tag}，不再提示更新与提醒（发布新版本后自动恢复）"
+            : $"已恢复 {item.Name} 的版本 {tag} 提醒";
+    }
+
+    /// <summary>清空 AI 译文缓存（磁盘 + 内存中的译文显示）。</summary>
+    public async Task<int> ClearTranslationCacheAsync()
+    {
+        var removed = await _translationCache.ClearAsync();
+        foreach (var item in Projects)
+        {
+            if (!item.IsTranslating)
+                item.ResetTranslation();
+        }
+        StatusText = $"已清空 AI 翻译缓存（{removed} 条）";
+        return removed;
+    }
 
     // ── 检查调度 ──────────────────────────────────────────────────
 
@@ -520,7 +554,8 @@ public sealed partial class MainViewModel : ObservableObject
                 item.IncludePrerelease,
                 item.Config.ETag,
                 token,
-                ct);
+                ct,
+                apiBaseUrl: Settings.GitHubApiBaseUrl);
 
             if (result.Error is not null)
             {
@@ -568,6 +603,7 @@ public sealed partial class MainViewModel : ObservableObject
                     ? $"发现预发布版本: {item.Name} {tag}, 检查时间: {time}"
                     : $"发现新版本: {item.Name} {tag}, 检查时间: {time}",
                 UpdateStatus.UpToDate => $"已是最新版本: {item.Name} {item.CurrentVersion}, 检查时间: {time}",
+                UpdateStatus.Ignored => $"已忽略版本: {item.Name} {tag}, 检查时间: {time}",
                 UpdateStatus.AheadOfLatest => $"当前版本高于最新发布: {item.Name} {item.CurrentVersion} > {tag}, 检查时间: {time}",
                 _ => $"检查完成: {item.Name} {tag}, 检查时间: {time}",
             };
@@ -600,11 +636,12 @@ public sealed partial class MainViewModel : ObservableObject
         }
         else
         {
-            var noVersion = Projects.Count(p => p.Status == UpdateStatus.Unknown);
+            var ignored = Projects.Count(p => p.Status == UpdateStatus.Ignored);
+        var noVersion = Projects.Count(p => p.Status == UpdateStatus.Unknown);
             var ahead = Projects.Count(p => p.Status == UpdateStatus.AheadOfLatest);
-            StatusText = noVersion == 0 && ahead == 0
+            StatusText = noVersion == 0 && ahead == 0 && ignored == 0
                 ? $"全部已是最新版本, 检查时间: {time}"
-                : $"检查完成: 共 {Projects.Count} 个项目（{noVersion} 个未设置当前版本，{ahead} 个版本高于最新发布）, 检查时间: {time}";
+                : $"检查完成: 共 {Projects.Count} 个项目（{noVersion} 个未设置当前版本，{ahead} 个版本高于最新发布，{ignored} 个已忽略版本）, 检查时间: {time}";
         }
     }
 

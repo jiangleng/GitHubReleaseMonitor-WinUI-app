@@ -102,6 +102,9 @@ public sealed class SettingsStore
 
             settings.AutoCheckIntervalMinutes = Math.Clamp(settings.AutoCheckIntervalMinutes, 0, 1440);
             settings.GitHubToken ??= "";
+            settings.GitHubApiBaseUrl = string.IsNullOrWhiteSpace(settings.GitHubApiBaseUrl)
+                ? "https://api.github.com"
+                : settings.GitHubApiBaseUrl.Trim().TrimEnd('/');
             settings.AcknowledgedUpdates = NormalizeAcknowledgedUpdates(settings.AcknowledgedUpdates);
             settings.AiBaseUrl ??= "https://api.openai.com/v1";
             settings.AiApiKey ??= "";
@@ -109,6 +112,8 @@ public sealed class SettingsStore
             settings.AiTargetLanguage = string.IsNullOrWhiteSpace(settings.AiTargetLanguage)
                 ? "简体中文"
                 : settings.AiTargetLanguage.Trim();
+            settings.AiMaxConcurrency = Math.Clamp(settings.AiMaxConcurrency <= 0 ? 3 : settings.AiMaxConcurrency, 1, 6);
+            settings.AiCustomPrompt ??= "";
             return settings;
         }
         catch (Exception)
