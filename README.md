@@ -180,7 +180,7 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - **流式与并行**：更新说明超过 7000 字符按行切分（每段最长 7000 字符、总长度上限 42000 字符，超限直接拒绝并提示），并发数由 `AppSettings.AiMaxConcurrency` 控制（1–6，默认 3，受分段数限制）；每段独立 120 秒请求超时与 300 秒流式总超时；`delta` 内容按分段顺序实时拼成预览，约每 250ms 推送一次到 UI；任一分段失败会取消其它未完成分段，抛出首个中文错误。每段遇到超时/网络/5xx/空响应等瞬态错误最多重试 2 次（重试前清空该段半截流式内容，API Key 无效等非瞬态错误不重试）。
 - **自定义提示词与清缓存**：`AiSettingsDialog` 支持填写附加翻译要求（`AiCustomPrompt`，≤2000 字符，附加到系统提示词）和「清空翻译缓存」按钮（清空磁盘缓存并重置各项目运行期译文）。
 - **后台翻译与切换项目**：翻译是每个项目独立的后台任务，翻译进行中可自由切换查看其它项目；左侧列表对该项目同时显示进度圈和「翻译中」标记。切回正在翻译的项目会立即看到流式预览与进度；后台项目不会覆盖当前查看项目的状态栏进度，切换离开时状态栏提示「已切换到…」，后台完成/失败仅在当前查看项目未翻译时提示。
-- **本地缓存**：`TranslationCacheStore` 以「仓库全名(小写) + Release Tag + 目标语言」为键，同时保存原文 SHA-256 校验；缓存文件为 `%LocalAppData%\GitHubReleaseMonitor\translation-cache.json`（最多 500 条，超限淘汰最旧，原子替换写入，损坏时改名 `.broken.<时间>` 忽略）。切换到已缓存项目、检查到新 Release 或点击「AI 翻译」时先查缓存，命中直接显示且不发起网络请求（已有内存译文时点击「重新翻译」跳过缓存）；原文内容或目标语言变化时缓存自动失效。
+- **本地缓存**：`TranslationCacheStore` 以「仓库全名(小写) + Release Tag + 目标语言 + 配置指纹」为键，同时保存原文 SHA-256 校验；配置指纹由 BaseUrl、Model、目标语言、自定义提示词、术语表计算（不含 API Key），修改翻译配置会自动失效。缓存文件为 `%LocalAppData%\GitHubReleaseMonitor\translation-cache.json`（最多 500 条，超限淘汰最旧，原子替换写入，损坏时改名 `.broken.<时间>` 忽略）。切换到已缓存项目、检查到新 Release 或点击「AI 翻译」时先查缓存，命中直接显示且不发起网络请求（已有内存译文时点击「重新翻译」跳过缓存）；原文内容、目标语言或翻译配置变化时缓存自动失效。
 - **调试日志**：`AppLog` 写入 `%LocalAppData%\GitHubReleaseMonitor\logs\app-yyyyMMdd.log`，记录应用启动、AI 配置保存（不含 Key）、翻译开始/结束、每分段开始、首字 TTFT、分段完成（tokens、耗时、finish、是否 SSE）、失败与缓存命中/写入等；菜单「帮助 → 打开日志目录」可直接打开；日志严禁写入 API Key。
 - **缓存与显示提示**：`AiTranslationService.ResolveTargetLanguage` 在目标语言为空时默认「简体中文」；译文仅在成功完成后写入缓存，失败不污染缓存。
 - **安全提示**：API Key 以明文保存在 `%LocalAppData%\GitHubReleaseMonitor\settings.json`，请勿在共享机器上保存高权限密钥；请求通过系统代理发出，翻译内容会发送给所配置的 AI 服务商。
@@ -194,6 +194,16 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - **单实例**：`App.OnLaunched` 使用 `Local\GitHubReleaseMonitor_SingleInstance_Mutex`；检测到已有实例时通过命名事件 `Local\GitHubReleaseMonitor_SingleInstance_Activate` 通知已有窗口调用 `MainWindow.ActivateFromSecondInstance()` → `RestoreFromTray()`，新实例退出。
 - **开机自启与启动最小化**：`StartupManager.TryApply(bool enable, out string? error)` 写入/删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `GitHubReleaseMonitor` 值（命令为 `"<exe>" --startup`）；保存设置时同步写入并记录/提示失败；`AppSettings.StartMinimizedToTray` 为 true 时 `OnRootLoaded` 完成启动检查后隐藏主窗口到托盘。
 - **发布脚本**：`scripts/release.ps1 -Version 1.0.0` 执行 `dotnet publish`（Release / win-x64 / 自包含 / 非打包 / WindowsAppSDK 自包含），把发布目录压缩为 `artifacts\GitHubReleaseMonitor-v1.0.0-win-x64.zip` 并生成同名 `.sha256` 文件。
+
+### 14. 更新筛选、推荐附件、限流与 AI 配置指纹（本轮新增）
+
+- **搜索与筛选**：`MainViewModel.SearchText`（匹配项目名、仓库名、当前版本、最新版本、状态）和 `FilterIndex`（全部项目 / 有新版本 / 已忽略版本 / 检查失败 / 已是最新版本）共同生成 `VisibleProjects`；`HasFilter`、`HasVisibleProjects`、`EmptyStateTitle`、`EmptyStateDescription` 驱动空状态提示，主界面提供「清除」按钮。筛选只影响显示，不改变后台检查与提醒（已忽略版本通过 `UpdateStatus.Ignored` 过滤）。
+- **推荐附件**：`AssetRecommender.PickRecommended` 从最新 Release 的附件中选择最适合当前 Windows 平台的安装包（.msi/.exe/.zip 优先，x64/amd64 权重最高，macOS/Linux/APK 永不推荐）；详情页在附件列表上方显示「推荐附件（自动匹配 Windows x64）」并提供「下载推荐附件」按钮，复用下载进度/取消逻辑。
+- **GitHub 条件请求**：`ProjectConfig.LastModified` 与 `ETag` 持久化，检查时发送 `If-None-Match` / `If-Modified-Since`，命中 `304 Not Modified` 直接复用 `CachedRelease` 且不视为失败；可显著降低限额消耗。
+- **GitHub 限流显示**：`GitHubService` 记录响应头 `X-RateLimit-Limit/Remaining/Reset`（`GitHubRateLimit`），状态栏显示「GitHub API 配额: remaining/limit，HH:mm 重置」，并按 `Retry-After`/重置时间退避。
+- **通知目标**：托盘气泡里的待确认列表记忆首个待确认项目 ID，点击气泡后自动选中该项目，便于直接处理。
+- **AI 术语表与配置指纹**：`AppSettings.AiGlossary`（术语/专名对照，附在系统提示词）；翻译缓存条目额外保存 `ConfigFingerprint`（BaseUrl、Model、目标语言、自定义提示、术语表的 SHA-256，**不含 API Key**）；修改任意翻译配置后旧缓存自动失效。目标语言改为可编辑下拉框（内置常用语言，也可手动输入 BCP-47/自定义名称）。
+- **设置迁移**：`AppSettings.SettingsVersion = 4`，`Stores` 在加载旧配置时规范化（补默认值/限制并发数/清理无效 API 地址）；保存为原子替换并做运行期字段校验。
 
 ## 构建与运行
 
@@ -223,8 +233,11 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
 5. 附件卡片中点击「下载」可一键下载该文件到 `下载\GitHubReleaseMonitor\<owner>_<repo>\<tag>\`，下载中可查看进度或取消，完成后点击「打开位置」在资源管理器中定位；「复制」仍复制附件链接；详情页「打开Release发布页面」在浏览器打开 Release 页面。
 6. 预发布版本：项目默认只监控正式版；在「编辑项目」中打开「包含预发布版本 (Pre-release)」后，检查更新会把预发布版作为最新版提示（列表显示「Pre」徽章）。“扫描本地软件”与“扫描结果”对话框中的同名开关会作为导入项目的默认值。
 7. 「设置」中可填 Token（可选）、自动检查间隔（分钟，0 关闭，默认 60 即每小时）、启动时检查开关。
-8. 托盘与提醒：点击窗口最小化按钮将隐藏到右下角托盘，托盘图标左键/双击恢复、右键可「立即检查更新」或「退出」；首次点击窗口关闭按钮（X）会询问「最小化到系统托盘」还是「退出程序」并记住选择，可在「设置 → 关闭主窗口（X）时」中修改为「每次关闭时询问 / 最小化到系统托盘 / 直接退出程序」。自动检查（含启动检查）发现未确认的新版本时弹出右下角气泡，点击气泡打开确认列表，点「确认」后这些版本不再提示（记录到 `settings.json` 的 `AcknowledgedUpdates`），点「稍后提醒」则下次检查继续提示。
-9. AI 翻译：点击工具栏「AI 模型」（或菜单「AI → AI 模型配置...」），选择服务预设或自定义 Base URL，填入 API Key，点击模型名称旁「获取模型列表」检测接口支持的模型并选择（也可手动填写），再点「测试连接」确认可用后保存。在详情页更新说明标题右侧点击「AI 翻译」，翻译完成后可点「查看原文 / 查看译文」切换；配置未完成时点击翻译会先引导打开配置对话框。
+8. 托盘与提醒：点击窗口最小化按钮将隐藏到右下角托盘，托盘图标左键/双击恢复、右键可「立即检查更新」或「退出」；首次点击窗口关闭按钮（X）会询问「最小化到系统托盘」还是「退出程序」并记住选择，可在「设置 → 关闭主窗口（X）时」中修改为「每次关闭时询问 / 最小化到系统托盘 / 直接退出程序」。自动检查（含启动检查）发现未确认的新版本时弹出右下角气泡，点击气泡自动选中首个待确认项目并打开确认列表，点「确认」后这些版本不再提示（记录到 `settings.json` 的 `AcknowledgedUpdates`），点「稍后提醒」则下次检查继续提示。
+9. AI 翻译：点击工具栏「AI 模型」（或菜单「AI → AI 模型配置...」），选择服务预设或自定义 Base URL，填入 API Key，点击模型名称旁「获取模型列表」检测接口支持的模型并选择（也可手动填写），再点「测试连接」确认可用后保存。可填写自定义提示词与术语表（如 `API=接口`，每行一条）并编辑目标语言。在详情页更新说明标题右侧点击「AI 翻译」，翻译完成后可点「查看原文 / 查看译文」切换；配置未完成时点击翻译会先引导打开配置对话框。
+10. 搜索筛选：左侧顶部搜索框可按项目名、仓库名、当前版本、最新版本、状态实时过滤；右侧下拉可按「全部项目 / 有新版本 / 已忽略版本 / 检查失败 / 已是最新版本」筛选，无结果时点击「清除」恢复全部。状态栏右侧实时显示 GitHub API 配额与重置时间（需仓库检查返回限流响应头）。
+11. 推荐附件：「下载文件」上方自动展示「推荐附件（自动匹配 Windows x64）」及「下载推荐附件」按钮（.msi/.exe/.zip 优先，x64/amd64 权重最高，不推荐 macOS/Linux/APK 附件）；下载过程与普通附件一致，可查看进度、取消和打开位置。
+12. 翻译缓存：译文按「仓库 + Release + 目标语言 + 翻译配置指纹」缓存到本地，修改 Base URL、模型、目标语言、提示词或术语表后旧译文自动失效；点击「AI 工具 → 清空翻译缓存」可手动重置。
 
 ## 已知限制与可扩展方向
 
@@ -234,7 +247,7 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
 - **列表拖拽排序 / 分栏宽度拖拽**：可加 `GridSplitter`（CommunityToolkit Labs）与拖拽排序。
 - **私有仓库**：已支持 Token 与自定义 GitHub API 地址（可指向 GitHub Enterprise/代理）；私有仓库附件的 `browser_download_url` 下载可能因鉴权失败，此时请使用「打开Release发布页面」在浏览器中下载。
 - **下载续传 / 校验和**：已支持 GitHub API 提供的 `digest`（SHA-256）校验；仍不支持断点续传和独立签名校验，大文件下载中断后需重新开始。
-- **AI 配置存储**：API Key 为明文保存在本机 `settings.json`；译文缓存以明文保存在 `translation-cache.json`（含 500 条上限与原文哈希校验），清理该文件即可重置缓存；运行日志位于 `logs\` 目录。
+- **AI 配置存储**：API Key 为明文保存在本机 `settings.json`；译文缓存保存在 `translation-cache.json`（含 500 条上限、原文哈希与配置指纹校验，配置指纹不含 API Key），清理该文件或点击「清空翻译缓存」即可重置；运行日志位于 `logs\` 目录。
 
 ## 验证记录
 
@@ -253,3 +266,5 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
 
 - 本轮新增（更新闭环、GitHub 稳定性、AI 增强、系统集成与发布）：构建通过（0 错误 0 警告）；临时 mock 测试程序验证：3 分段并发（并发上限 2 时观测 `maxActive=2`、共 3 次分段请求）、SSE 流式拼接与进度到 3/3、单段 HTTP 500 自动重试后成功（总请求 4 次）、自定义提示词随请求发送、附件 SHA-256 匹配成功且不匹配时报错并清理临时文件、`StartupManager` 写入与删除 HKCU Run 值；真实应用启动并再次启动时，第二个实例退出、原进程保持单实例并记录「检测到已有实例运行，已通知其恢复主窗口并退出新实例」与「从第二次启动恢复主窗口」。
 - 本轮新增（本地版本同步完善）：构建通过（0 错误 0 警告）。启动应用后日志显示 `本地版本检测: 扫描 5 个项目，缓存命中 0 项，匹配 9 项` 并生成 `local-scan-cache.json`；`projects.json` 已持久化 `LocalDetectedVersion`、`LocalVersionEvidence`、`LocalVersionCheckedAt` 与 `LocalSourcePath`；UI Automation 读取详情区显示「本机版本: 1.9.12（检测于 …）」「本地位置: 未识别」「识别依据: 注册表 URLInfoAbout 指向 GitHub」。随后触发「立即检查更新」日志显示 `本地版本检测: 全部来自本地路径或缓存（缓存命中 5 项）`，无新增全盘扫描；点击「重新扫描本地版本」日志显示 `本地版本检测: 扫描 1 个项目，缓存命中 0 项，匹配 1 项`，验证手动强制重扫生效。
+
+- 本轮新增（更新筛选与通知目标、推荐附件、GitHub 条件请求与限流、AI 术语表/配置指纹与目标语言编辑）：构建通过（0 错误 0 警告）。UI Automation 实测：状态栏显示 `GitHub API 配额: 4945/5000，15:22 重置`；9 个项目均已写入 `ETag` 与 `LastModified` 到 `projects.json`；搜索 `DBeaver` 实时过滤为 1 项，搜索无匹配显示空状态与「清除」按钮，点击「清除」恢复 9 项；筛选「已忽略版本」为空后清除恢复；选中 Cherry Studio 显示推荐附件文本 `推荐附件（自动匹配 Windows x64）: Cherry-Studio-2.2.11-win-x64-setup.exe` 与「下载推荐附件」按钮。临时测试程序（已删除）验证：API Key 不影响配置指纹，术语表/自定义提示词/目标语言变更会改变指纹；缓存同配置命中、不同指纹/语言/原文失效、落盘重载命中且 JSON 不含 Key；`AssetRecommender` 在混合附件中选中 Windows x64 `.msi`，且不推荐 Linux/macOS/APK；TCP mock SSE 服务验证请求 `stream:true`、模型/自定义提示/术语表实际进入请求体、不含 API Key、流式 delta 合并为完整译文并触发 partial 进度。真实 GitHub 限流响应头与 304 条件请求需在有配额环境长时间观察日志确认。
