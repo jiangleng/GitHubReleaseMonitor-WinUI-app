@@ -21,14 +21,21 @@ public sealed class LocalSoftwareScanner
 
     private const int MaxSearchQueries = 15;
     private const int MaxPendingCandidates = 80;
+    private const int MaxReleaseVerifications = 12;
     private const int MaxReadmeBytes = 128 * 1024;
     private const int MaxVisitedDirectoriesPerRoot = 4000;
 
-    private sealed record PendingCandidate(string Name, string Version, string SourcePath, string Evidence, bool Prefer);
+    private sealed record PendingCandidate(string Name, string Version, string SourcePath, string Evidence, bool Prefer, string Company = "");
 
     private sealed record DirectHit(string Owner, string Repo, string Version, string Evidence);
 
-    private sealed record ExeInfo(string Name, string Version);
+    private sealed record ExeInfo(string Name, string Version, string Company = "");
+
+    private static readonly Regex AppDataGithubIdRegex = new(
+        @"^[A-Za-z0-9][A-Za-z0-9_-]*\.github\.([A-Za-z0-9-]+)\.([A-Za-z0-9._-]+)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private List<(string Owner, string Repo, string DirName)>? _appDataGithubIds;
 
     private static readonly (RegistryHive Hive, RegistryView View, string SubKey)[] UninstallRoots =
     {
@@ -120,14 +127,15 @@ public sealed class LocalSoftwareScanner
             result.Candidates.Add(candidate);
         }
 
-        void AddPending(string name, string version, string sourcePath, string evidence, bool prefer)
+        void AddPending(string name, string version, string sourcePath, string evidence, bool prefer, string company = "")
         {
             var clean = CleanDisplayName(name);
             if (clean.Length < 2 || IsExcludedName(clean, null)) return;
             if (pending.Count >= MaxPendingCandidates) return;
             var key = NormalizeName(clean) + "|" + CleanVersion(version);
             if (pending.Any(p => NormalizeName(p.Name) + "|" + CleanVersion(p.Version) == key)) return;
-            pending.Add(new PendingCandidate(clean, CleanVersion(version), sourcePath ?? "", evidence, prefer));
+            pending.Add(new PendingCandidate(clean, CleanVersion(version), sourcePath ?? "", evidence, prefer,
+                CleanDisplayName(company)));
         }
 
         await Task.Run(() =>
@@ -212,6 +220,7 @@ public sealed class LocalSoftwareScanner
         var ordered = pending.OrderByDescending(p => p.Prefer).ThenBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
         var total = 0;
         var consecutiveErrors = 0;
+        var releaseBudget = new[] { MaxReleaseVerifications };
 
         foreach (var item in ordered)
         {
@@ -232,7 +241,7 @@ public sealed class LocalSoftwareScanner
             total++;
             progress?.Report($"正在通过 GitHub 搜索匹配（{total}/{Math.Min(MaxSearchQueries, ordered.Count)}）：{item.Name} ...");
 
-            var response = await _github.SearchRepositoriesAsync(query, token, 5, ct).ConfigureAwait(false);
+            var response = await _github.SearchRepositoriesAsync(query, token, 10, ct).ConfigureAwait(false);
             if (response.Error is not null)
             {
                 consecutiveErrors++;
@@ -246,9 +255,21 @@ public sealed class LocalSoftwareScanner
             }
             consecutiveErrors = 0;
 
-            var (best, exact) = PickBest(item.Name, response.Items);
+            var (best, exact, ambiguous, versionVerified) = await PickBestAsync(item, response.Items, token, releaseBudget, ct)
+                .ConfigureAwait(false);
             if (best is null) continue;
             if (!seen.Add(best.FullName)) continue;
+
+            string evidence;
+            if (ambiguous)
+                evidence = "GitHub 搜索（存在多个相近仓库，请核对）";
+            else if (exact)
+                evidence = "GitHub 搜索（名称/厂商完全匹配）";
+            else if (versionVerified)
+                evidence = "GitHub 搜索（名称相近且版本一致）";
+            else
+                evidence = "GitHub 搜索（名称相近，请核对）";
+            var trusted = (exact || versionVerified) && !ambiguous;
 
             result.Candidates.Add(new ScanCandidate
             {
@@ -256,31 +277,120 @@ public sealed class LocalSoftwareScanner
                 Owner = best.Owner,
                 Repo = best.Repo,
                 LocalVersion = CleanVersion(item.Version),
-                Evidence = (exact ? "GitHub 搜索（名称完全匹配）" : "GitHub 搜索（名称相近，请核对）") + " · " + item.Evidence,
+                Evidence = evidence + " · " + item.Evidence,
                 SourcePath = item.SourcePath,
-                Confidence = exact ? ScanConfidence.Medium : ScanConfidence.Low,
-                IsSelected = exact,
+                Confidence = trusted ? ScanConfidence.Medium : ScanConfidence.Low,
+                IsSelected = trusted,
             });
         }
     }
 
-    private static (RepoSearchItem? Best, bool Exact) PickBest(string name, IReadOnlyList<RepoSearchItem> items)
+    private static List<(RepoSearchItem Item, int Score, bool Exact, bool VersionVerified)> ScoreRepoCandidates(
+        string name, string company, IReadOnlyList<RepoSearchItem> items)
     {
         var target = NormalizeName(name);
-        if (target.Length < 2) return (null, false);
+        var companyKey = NormalizeName(company);
+        var now = DateTimeOffset.UtcNow;
+        var scored = new List<(RepoSearchItem Item, int Score, bool Exact, bool VersionVerified)>();
+        if (target.Length < 2) return scored;
 
-        RepoSearchItem? partial = null;
         foreach (var item in items)
         {
             var repoKey = NormalizeName(item.Repo);
-            if (repoKey == target) return (item, true);
-            if (partial is null && repoKey.Length >= 3 &&
-                (target.Contains(repoKey, StringComparison.Ordinal) || repoKey.Contains(target, StringComparison.Ordinal)))
-            {
-                partial = item;
-            }
+            if (repoKey.Length < 2) continue;
+
+            var exactName = repoKey == target;
+            var exactCompany = companyKey.Length >= 3 && repoKey == companyKey;
+            var partialName = !exactName && repoKey.Length >= 3 &&
+                (repoKey.Contains(target, StringComparison.Ordinal) || target.Contains(repoKey, StringComparison.Ordinal));
+            var partialCompany = !exactCompany && companyKey.Length >= 3 &&
+                (repoKey.Contains(companyKey, StringComparison.Ordinal) || companyKey.Contains(repoKey, StringComparison.Ordinal));
+            if (!exactName && !exactCompany && !partialName && !partialCompany) continue;
+
+            var score = exactName ? 120 : exactCompany ? 125 : 40;
+            if (partialCompany && !partialName) score += 10;
+            if (item.Archived) score -= 200;
+            if (item.Fork) score -= 60;
+            if (item.PushedAt is { } pushed && pushed > now.AddMonths(-18)) score += 10;
+            score += Math.Min(item.Stargazers, 5000) / 500;
+            scored.Add((item, score, exactName || exactCompany, false));
         }
-        return (partial, false);
+
+        scored.Sort((a, b) =>
+        {
+            var c = b.Score.CompareTo(a.Score);
+            return c != 0 ? c : b.Item.Stargazers.CompareTo(a.Item.Stargazers);
+        });
+        return scored;
+    }
+
+    private static bool IsAmbiguous(List<(RepoSearchItem Item, int Score, bool Exact, bool VersionVerified)> scored)
+        => scored.Count > 1 && scored[1].Score >= scored[0].Score - 15 && scored[1].Score >= 40;
+
+    private async Task<(RepoSearchItem? Best, bool Exact, bool Ambiguous, bool VersionVerified)> PickBestAsync(
+        PendingCandidate pending,
+        IReadOnlyList<RepoSearchItem> items,
+        string? token,
+        int[] releaseBudget,
+        CancellationToken ct)
+    {
+        var scored = ScoreRepoCandidates(pending.Name, pending.Company, items);
+        if (scored.Count == 0) return (null, false, false, false);
+
+        var localVersion = CleanVersion(pending.Version);
+        var needVerify = (IsAmbiguous(scored) || !scored[0].Exact || scored[0].Item.Archived || scored[0].Item.Fork) &&
+                         localVersion.Length > 0 && releaseBudget[0] > 0;
+        if (needVerify)
+        {
+            var verifyCount = Math.Min(3, scored.Count);
+            for (var i = 0; i < verifyCount && releaseBudget[0] > 0; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (repo, score, exact, _) = scored[i];
+                releaseBudget[0]--;
+                var latest = await _github
+                    .FetchLatestReleaseAsync(repo.Owner, repo.Repo, includePrerelease: true, etag: null, token, ct)
+                    .ConfigureAwait(false);
+                if (latest.Error is not null || latest.Release is null) continue;
+                var delta = VersionMatchDelta(latest.Release.TagName, localVersion);
+                if (delta == 0) continue;
+                var verified = delta >= 140;
+                scored[i] = (repo, score + delta, exact, verified);
+            }
+            scored.Sort((a, b) =>
+            {
+                var c = b.Score.CompareTo(a.Score);
+                return c != 0 ? c : b.Item.Stargazers.CompareTo(a.Item.Stargazers);
+            });
+        }
+
+        var best = scored[0];
+        var ambiguous = IsAmbiguous(scored);
+        return (best.Item, best.Exact, ambiguous, best.VersionVerified);
+    }
+
+    /// <summary>比较候选仓库最新版本与本地版本，返回评分修正值。</summary>
+    private static int VersionMatchDelta(string? latestTag, string localVersion)
+    {
+        var latest = CleanVersion(latestTag ?? "");
+        if (latest.Length == 0 || !VersionComparer.IsValid(latest) || !VersionComparer.IsValid(localVersion)) return 0;
+
+        var cmp = VersionComparer.Compare(latest, localVersion);
+        var latestMajor = MajorOf(latest);
+        var localMajor = MajorOf(localVersion);
+        if (cmp == 0) return 140;
+        if (cmp > 0) return latestMajor == localMajor ? 70 : 20;
+        return latestMajor == localMajor ? -20 : -140;
+    }
+
+    private static int MajorOf(string version)
+    {
+        var text = version.TrimStart('v', 'V');
+        var dot = text.IndexOf('.');
+        var head = dot >= 0 ? text[..dot] : text;
+        var dash = head.IndexOf('-');
+        if (dash >= 0) head = head[..dash];
+        return int.TryParse(head, out var n) ? n : -1;
     }
 
     private static string BuildSearchQuery(string name)
@@ -295,7 +405,7 @@ public sealed class LocalSoftwareScanner
 
     // ── 扫描来源 1：已安装程序（注册表 Uninstall） ─────────────────────
 
-    private void ScanInstalledPrograms(Action<ScanCandidate> emit, Action<string, string, string, string, bool> addPending, CancellationToken ct)
+    private void ScanInstalledPrograms(Action<ScanCandidate> emit, Action<string, string, string, string, bool, string> addPending, CancellationToken ct)
     {
         foreach (var root in UninstallRoots)
         {
@@ -343,7 +453,8 @@ public sealed class LocalSoftwareScanner
                         {
                             hit = TryReadElectronInfo(installLocation, ct)
                                   ?? TryReadPackageJsonRepo(installLocation, ct)
-                                  ?? TryReadGitRemote(installLocation, ct);
+                                  ?? TryReadGitRemote(installLocation, ct)
+                                  ?? TryReadAppDataIdentifier(displayName);
                             if (hit is null)
                             {
                                 var readmeHit = TryFindReadmeGithubRepo(installLocation, displayName, ct);
@@ -380,7 +491,10 @@ public sealed class LocalSoftwareScanner
                         }
                         else
                         {
-                            addPending(displayName, version, installLocation, "已安装程序（注册表）", installLocation.Length > 0);
+                            var company = Directory.Exists(installLocation)
+                                ? TryReadExeFromDirectory(installLocation, 2, ct)?.Company ?? ""
+                                : "";
+                            addPending(displayName, version, installLocation, "已安装程序（注册表）", installLocation.Length > 0, company);
                         }
                     }
                     catch (OperationCanceledException)
@@ -406,7 +520,7 @@ public sealed class LocalSoftwareScanner
 
     // ── 扫描来源 2：常见程序目录 ─────────────────────────────────────
 
-    private void ScanCommonProgramDirs(Action<ScanCandidate> emit, Action<string, string, string, string, bool> addPending, CancellationToken ct)
+    private void ScanCommonProgramDirs(Action<ScanCandidate> emit, Action<string, string, string, string, bool, string> addPending, CancellationToken ct)
     {
         var roots = new List<string>();
         AddIfExists(roots, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
@@ -445,7 +559,8 @@ public sealed class LocalSoftwareScanner
                 {
                     var directHit = TryReadElectronInfo(dir, ct)
                                     ?? TryReadPackageJsonRepo(dir, ct)
-                                    ?? TryReadGitRemote(dir, ct);
+                                    ?? TryReadGitRemote(dir, ct)
+                                    ?? TryReadAppDataIdentifier(dirName);
                     var readmeHit = directHit is null ? TryFindReadmeGithubRepo(dir, dirName, ct) : null;
                     var hit = directHit ?? readmeHit;
                     if (hit is not null)
@@ -470,7 +585,7 @@ public sealed class LocalSoftwareScanner
                     {
                         var exe = TryReadExeFromDirectory(dir, 2, ct);
                         var name = !string.IsNullOrWhiteSpace(exe?.Name) ? exe!.Name : dirName;
-                        addPending(name, exe?.Version ?? "", dir, "常见程序目录", true);
+                        addPending(name, exe?.Version ?? "", dir, "常见程序目录", true, exe?.Company ?? "");
                     }
                 }
                 catch (OperationCanceledException)
@@ -490,7 +605,7 @@ public sealed class LocalSoftwareScanner
     private void ScanCustomDirectories(
         ScanOptions options,
         Action<ScanCandidate> emit,
-        Action<string, string, string, string, bool> addPending,
+        Action<string, string, string, string, bool, string> addPending,
         ScanResult result,
         CancellationToken ct)
     {
@@ -537,7 +652,9 @@ public sealed class LocalSoftwareScanner
                     }
                     else
                     {
-                        var directHit = TryReadElectronInfo(dir, ct) ?? TryReadPackageJsonRepo(dir, ct);
+                        var directHit = TryReadElectronInfo(dir, ct)
+                                        ?? TryReadPackageJsonRepo(dir, ct)
+                                        ?? TryReadAppDataIdentifier(dirName);
                         var readmeHit = directHit is null ? TryFindReadmeGithubRepo(dir, dirName, ct) : null;
                         var hit = directHit ?? readmeHit;
                         if (hit is not null)
@@ -563,7 +680,7 @@ public sealed class LocalSoftwareScanner
                         {
                             var exe = ReadTopLevelExe(dir, ct);
                             if (exe is not null)
-                                addPending(exe.Name, exe.Version, dir, "自定义目录中的可执行文件", false);
+                                addPending(exe.Name, exe.Version, dir, "自定义目录中的可执行文件", false, exe.Company);
                         }
                     }
 
@@ -789,6 +906,59 @@ public sealed class LocalSoftwareScanner
         }
     }
 
+    private DirectHit? TryReadAppDataIdentifier(string appName)
+    {
+        var target = NormalizeName(appName);
+        if (target.Length < 3) return null;
+
+        var ids = _appDataGithubIds;
+        if (ids is null)
+        {
+            ids = new List<(string Owner, string Repo, string DirName)>();
+            var roots = new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            };
+            foreach (var root in roots)
+            {
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+                string[] dirs;
+                try
+                {
+                    dirs = Directory.GetDirectories(root);
+                }
+                catch
+                {
+                    continue;
+                }
+                foreach (var dir in dirs)
+                {
+                    var dirName = Path.GetFileName(dir);
+                    var match = AppDataGithubIdRegex.Match(dirName);
+                    if (!match.Success) continue;
+                    if (!GitHubService.TryParseRepo($"{match.Groups[1].Value}/{match.Groups[2].Value}", out var owner, out var repo))
+                        continue;
+                    if (!ids.Any(x => x.Owner.Equals(owner, StringComparison.OrdinalIgnoreCase) &&
+                                      x.Repo.Equals(repo, StringComparison.OrdinalIgnoreCase)))
+                        ids.Add((owner, repo, dirName));
+                }
+            }
+            _appDataGithubIds = ids;
+        }
+
+        var matches = ids.Where(x =>
+        {
+            var repoKey = NormalizeName(x.Repo);
+            return repoKey.Length >= 3 &&
+                   (repoKey.Contains(target, StringComparison.Ordinal) || target.Contains(repoKey, StringComparison.Ordinal));
+        }).ToList();
+        if (matches.Count != 1) return null;
+
+        var hit = matches[0];
+        return new DirectHit(hit.Owner, hit.Repo, "", $"应用数据目录标识 {hit.DirName}");
+    }
+
     private static string? TryGetGitVersion(string dir)
     {
         try
@@ -1008,7 +1178,7 @@ public sealed class LocalSoftwareScanner
             var version = CleanVersion(vi.ProductVersion);
             if (version.Length == 0) version = CleanVersion(vi.FileVersion);
             if (string.IsNullOrWhiteSpace(name) && version.Length == 0) return null;
-            return new ExeInfo(CleanDisplayName(name), version);
+            return new ExeInfo(CleanDisplayName(name), version, CleanDisplayName(company));
         }
         catch
         {

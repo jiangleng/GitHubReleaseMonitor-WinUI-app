@@ -80,7 +80,7 @@ public sealed partial class ScanCandidate : ObservableObject
         _ => "置信度：低",
     };
 
-    public string RepoLine => $"{RepoFullName}    {VersionDisplay}    {ConfidenceText}";
+    public string RepoLine => $"{VersionDisplay}    {ConfidenceText}";
 
     public string SourceLine => string.Join(" · ", new[] { Evidence, SourcePath }.Where(s => !string.IsNullOrWhiteSpace(s)));
 

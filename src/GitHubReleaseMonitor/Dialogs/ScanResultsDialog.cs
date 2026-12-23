@@ -1,4 +1,5 @@
 using GitHubReleaseMonitor.Models;
+using GitHubReleaseMonitor.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -18,6 +19,7 @@ public sealed class ScanResultsDialog : ContentDialog
 
     private readonly IReadOnlyList<ScanCandidate> _candidates;
     private readonly List<CheckBox> _checkBoxes = new();
+    private readonly Dictionary<ScanCandidate, TextBox> _repoBoxes = new();
     private CheckBox _prereleaseBox = null!;
     private readonly TextBlock _errorText = new()
     {
@@ -89,7 +91,7 @@ public sealed class ScanResultsDialog : ContentDialog
 
             var hint = new TextBlock
             {
-                Text = "请核对“名称 → 仓库”的对应关系；导入后可随时编辑或删除。",
+                Text = "请核对“名称 → 仓库”的对应关系；仓库可直接改为 owner/repo，导入后可随时编辑或删除。",
                 FontSize = 12,
                 Foreground = HintBrush,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -155,6 +157,20 @@ public sealed class ScanResultsDialog : ContentDialog
         };
         textPanel.Children.Add(title);
 
+        var repoBox = new TextBox
+        {
+            Text = candidate.RepoFullName,
+            PlaceholderText = "owner/repo",
+            FontSize = 12,
+            MinWidth = 280,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            IsEnabled = candidate.IsSelectable && !candidate.AlreadyMonitored,
+            Padding = new Thickness(8, 4, 8, 4),
+            Margin = new Thickness(0, 2, 0, 0),
+        };
+        _repoBoxes[candidate] = repoBox;
+        textPanel.Children.Add(repoBox);
+
         var repoLine = new TextBlock
         {
             Text = candidate.RepoLine,
@@ -205,6 +221,42 @@ public sealed class ScanResultsDialog : ContentDialog
             _errorText.Visibility = Visibility.Visible;
             return;
         }
+
+        var errors = new List<string>();
+        foreach (var candidate in selected)
+        {
+            if (!_repoBoxes.TryGetValue(candidate, out var box)) continue;
+            var input = box.Text.Trim();
+            if (!GitHubService.TryParseRepo(input, out var owner, out var repo))
+            {
+                errors.Add($"“{candidate.Name}”的仓库“{input}”不是有效的 owner/repo");
+                continue;
+            }
+            candidate.Owner = owner;
+            candidate.Repo = repo;
+        }
+        if (errors.Count > 0)
+        {
+            args.Cancel = true;
+            _errorText.Text = string.Join("\n", errors.Take(4));
+            _errorText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        var duplicate = selected
+            .GroupBy(c => c.RepoFullName, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() > 1)
+            .Select(g => g.Key)
+            .ToList();
+        if (duplicate.Count > 0)
+        {
+            args.Cancel = true;
+            _errorText.Text = "以下仓库被多个候选项目选中，请取消勾选或修改仓库：" + string.Join("、", duplicate);
+            _errorText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        _errorText.Visibility = Visibility.Collapsed;
         SelectedCandidates = selected;
         args.Cancel = false;
     }

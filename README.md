@@ -60,7 +60,7 @@ src/GitHubReleaseMonitor/
    ├─ ProjectEditDialog.cs       # 添加/编辑项目（仓库格式解析、重复校验、版本校验）
    ├─ SettingsDialog.cs          # 设置
    ├─ ScanOptionsDialog.cs       # 扫描来源/自定义目录/递归深度/GitHub 搜索选项
-   └─ ScanResultsDialog.cs       # 扫描候选列表（名称对应仓库、置信度、本地版本），勾选导入
+   └─ ScanResultsDialog.cs       # 扫描候选列表（名称对应仓库可编辑、置信度、本地版本），勾选导入
 ```
 
 ## 架构与关键设计
@@ -135,9 +135,9 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 ### 10. 扫描本地软件（`LocalSoftwareScanner`）
 
 - 三个来源：注册表 Uninstall 列表（HKLM/HKCU × 64/32 位视图，过滤系统组件、补丁、运行库、Microsoft 等发布者）；常见程序目录（`Program Files`、`Program Files (x86)`、`LocalAppData\Programs` 一级子目录）；用户自定义目录（按设置深度递归，跳过 `node_modules/.git/bin/obj/dist/build` 等噪声目录）。
-- 直接证据（置信度高）：Git 仓库 `.git/config` 的 `origin` 远程地址（版本取 `git describe --tags --abbrev=0`）；Electron `resources/app-update.yml`（`provider: github` + `owner/repo`，版本取 `package.json` 或 exe 版本信息）；`package.json` 的 `repository/homepage`；注册表 `URLInfoAbout/URLUpdateInfo`；README 中的 GitHub 链接（名称不匹配时降为中置信度且默认不勾选）。
-- 无法直连的软件进入待匹配列表（最多 80 个，按名称+版本去重），按名称调用 GitHub 仓库搜索（`/search/repositories?q=<名称> in:name&sort=stars`，最多 15 次；连续 2 次失败停止）：归一化名称（小写、去版本号/portable/setup/x64 等停用词）完全相同 → 中置信度并默认勾选；包含关系 → 低置信度不勾选。
-- 扫描结果以 `ScanCandidate` 展示（名称、`owner/repo`、本地版本、置信度、识别依据与路径），已在监控列表的项目标记「已在监控列表」且不可勾选；导入时用本地版本作为 `CurrentVersion`、`IncludePrerelease` 取扫描选项（默认 `false`），批量落盘后调用 `CheckItemsAsync` 立即检查更新。
+- 直接证据（置信度高）：Git 仓库 `.git/config` 的 `origin` 远程地址（版本取 `git describe --tags --abbrev=0`）；Electron `resources/app-update.yml`（`provider: github` + `owner/repo`，版本取 `package.json` 或 exe 版本信息）；`package.json` 的 `repository/homepage`；注册表 `URLInfoAbout/URLUpdateInfo`；Tauri 等应用在 `%APPDATA%`/`%LOCALAPPDATA%` 下形如 `io.github.<owner>.<repo>` 的应用数据目录标识（与软件名归一化匹配且唯一时采用）；README 中的 GitHub 链接（名称不匹配时降为中置信度且默认不勾选）。
+- 无法直连的软件进入待匹配列表（最多 80 个，按名称+版本去重），保留 exe 的 `CompanyName`（如 `Clash Verge Rev`）；按名称调用 GitHub 仓库搜索（`/search/repositories?q=<名称> in:name&sort=stars`，每次取 10 条、最多 15 次；连续 2 次失败停止）。候选评分：仓库名与软件名或 `CompanyName` 归一化完全相同（120/125 分）> 包含关系（40 分）；已归档仓库 -200、Fork -60、近 18 个月有推送 +10，Star 作为次级排序。名称匹配有歧义、仅部分匹配或最佳仓库已归档/Fork 且本地有版本时，最多核对 3 个候选的最新 Release（每轮上限 12 次）：Tag 与本地版本完全一致 +140、本地落后且主版本相同 +70、本地高于候选最新且主版本不同 -140；可信且无歧义时中置信度并默认勾选（名称+厂商匹配 / 版本核对一致），否则低置信度不勾选并提示核对。
+- 扫描结果以 `ScanCandidate` 展示（名称、可编辑的 `owner/repo` 文本框、本地版本、置信度、识别依据与路径），已在监控列表的项目标记「已在监控列表」且不可勾选；确认导入时校验 `owner/repo` 格式与选中项之间的重复，导入时再跳过已存在项目，用本地版本作为 `CurrentVersion`、`IncludePrerelease` 取扫描选项（默认 `false`），批量落盘后调用 `CheckItemsAsync` 立即检查更新。
 - 扫描在后台线程执行（`Task.Run` + `IProgress<string>` 回报状态栏），取消令牌已贯通；单个注册表项/目录解析失败会被忽略，不影响整体扫描。
 
 ### 11. Pre-release 与附件下载

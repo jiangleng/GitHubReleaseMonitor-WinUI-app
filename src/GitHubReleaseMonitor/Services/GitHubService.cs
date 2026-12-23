@@ -35,6 +35,7 @@ public sealed class RepoSearchItem
     public int Stargazers { get; init; }
     public bool Fork { get; init; }
     public bool Archived { get; init; }
+    public DateTimeOffset? PushedAt { get; init; }
     public string Description { get; init; } = "";
 }
 
@@ -201,7 +202,7 @@ public sealed class GitHubService
             return new RepoSearchResponse { Error = "搜索关键词为空" };
 
         var url = "https://api.github.com/search/repositories" +
-                  $"?q={Uri.EscapeDataString(query)}&sort=stars&order=desc&per_page={Math.Clamp(limit, 1, 10)}";
+                  $"?q={Uri.EscapeDataString(query)}&sort=stars&order=desc&per_page={Math.Clamp(limit, 1, 30)}";
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         if (!string.IsNullOrWhiteSpace(token))
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
@@ -236,6 +237,7 @@ public sealed class GitHubService
                         Stargazers = item.StargazersCount,
                         Fork = item.Fork,
                         Archived = item.Archived,
+                        PushedAt = item.PushedAt,
                         Description = item.Description ?? "",
                     });
                 }
@@ -354,6 +356,7 @@ public sealed class GitHubService
         [JsonPropertyName("stargazers_count")] public int StargazersCount { get; set; }
         [JsonPropertyName("fork")] public bool Fork { get; set; }
         [JsonPropertyName("archived")] public bool Archived { get; set; }
+        [JsonPropertyName("pushed_at")] public DateTimeOffset? PushedAt { get; set; }
         [JsonPropertyName("description")] public string? Description { get; set; }
     }
 

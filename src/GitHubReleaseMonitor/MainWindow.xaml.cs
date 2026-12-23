@@ -342,8 +342,14 @@ public sealed partial class MainWindow : Window
             }
 
             var added = new List<ProjectItemViewModel>();
+            var skipped = 0;
             foreach (var candidate in selected)
             {
+                if (!existing.Add(candidate.RepoFullName))
+                {
+                    skipped++;
+                    continue;
+                }
                 var config = new ProjectConfig
                 {
                     Id = Guid.NewGuid(),
@@ -356,9 +362,18 @@ public sealed partial class MainWindow : Window
                 added.Add(ViewModel.AddProject(config));
             }
 
+            if (added.Count == 0)
+            {
+                ViewModel.SetStatus($"扫描完成：选中的 {skipped} 个项目均已在监控列表中");
+                await ShowMessageAsync("未导入项目", "选中的仓库都已在监控列表中，未新增任何项目。");
+                return;
+            }
+
             await ViewModel.SaveProjectsAsync();
             ViewModel.RefreshSummary();
-            ViewModel.SetStatus($"已导入 {added.Count} 个项目，正在检查更新...");
+            ViewModel.SetStatus(skipped > 0
+                ? $"已导入 {added.Count} 个项目（跳过 {skipped} 个已存在），正在检查更新..."
+                : $"已导入 {added.Count} 个项目，正在检查更新...");
             await ViewModel.CheckItemsAsync(added);
         }
         catch (Exception ex)
