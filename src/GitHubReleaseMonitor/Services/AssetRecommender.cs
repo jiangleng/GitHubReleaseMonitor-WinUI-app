@@ -63,6 +63,9 @@ public static class AssetRecommender
         else if (EndsWithAny(lower, ".gz", ".xz", ".bz2", ".tar")) score -= 10;
         else score -= 15;
 
+        // 安装包优先于压缩包：一键下载后可直接打开/运行安装程序
+        if (EndsWithAny(lower, ".exe", ".msi", ".msix", ".msixbundle", ".appx", ".appxbundle")) score += 60;
+
         if (lower.Contains("setup") || lower.Contains("installer") || lower.Contains("install")) score += 8;
         if (lower.Contains("portable")) score += 4;
         if (lower.Contains("symbols") || lower.Contains("debug")) score -= 80;

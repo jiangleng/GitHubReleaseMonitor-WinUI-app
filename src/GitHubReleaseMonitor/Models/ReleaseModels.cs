@@ -32,10 +32,14 @@ public sealed class ReleaseAsset : ObservableObject
 
     // ── 运行期下载状态（不序列化） ─────────────────────────────────
 
+    private bool _isQueued;
     private bool _isDownloading;
     private double _downloadProgress;
     private bool _progressKnown;
     private string _downloadedPath = "";
+
+    /// <summary>是否正在排队等待下载槽位。</summary>
+    [JsonIgnore] public bool IsQueued => _isQueued;
 
     /// <summary>是否正在下载该附件。</summary>
     [JsonIgnore] public bool IsDownloading => _isDownloading;
@@ -48,28 +52,67 @@ public sealed class ReleaseAsset : ObservableObject
 
     [JsonIgnore] public bool HasDownloaded => _downloadedPath.Length > 0;
 
-    [JsonIgnore] public bool CanDownload => !_isDownloading && !string.IsNullOrWhiteSpace(BrowserDownloadUrl);
+    [JsonIgnore] public bool CanDownload => !_isDownloading && !_isQueued && !string.IsNullOrWhiteSpace(BrowserDownloadUrl);
 
-    [JsonIgnore] public bool IsIndeterminate => _isDownloading && !_progressKnown;
+    [JsonIgnore] public bool IsIndeterminate => (_isDownloading && !_progressKnown) || _isQueued;
 
-    [JsonIgnore] public Visibility IsDownloadingVisibility => _isDownloading ? Visibility.Visible : Visibility.Collapsed;
+    /// <summary>进度条/取消按钮可见性：排队中或下载中都显示。</summary>
+    [JsonIgnore] public Visibility IsDownloadingVisibility => _isQueued || _isDownloading ? Visibility.Visible : Visibility.Collapsed;
 
     [JsonIgnore] public Visibility DownloadedVisibility => HasDownloaded ? Visibility.Visible : Visibility.Collapsed;
 
     [JsonIgnore] public Visibility DownloadStateVisibility =>
-        _isDownloading || HasDownloaded ? Visibility.Visible : Visibility.Collapsed;
+        _isQueued || _isDownloading || HasDownloaded ? Visibility.Visible : Visibility.Collapsed;
 
-    [JsonIgnore] public string DownloadButtonText => _isDownloading
-        ? (_progressKnown ? $"下载中 {_downloadProgress:0}%" : "下载中…")
-        : HasDownloaded ? "重新下载" : "下载";
+    [JsonIgnore] public string DownloadButtonText => _isQueued
+        ? "排队等待"
+        : _isDownloading
+            ? (_progressKnown ? $"下载中 {_downloadProgress:0}%" : "下载中…")
+            : HasDownloaded ? "重新下载" : "下载";
 
-    [JsonIgnore] public string DownloadStateText => _isDownloading
-        ? (_progressKnown ? $"正在下载… {_downloadProgress:0}%" : "正在下载…")
-        : HasDownloaded ? $"已下载：{_downloadedPath}" : "";
+    [JsonIgnore] public string DownloadStateText => _isQueued
+        ? "排队等待下载…"
+        : _isDownloading
+            ? (_progressKnown ? $"正在下载… {_downloadProgress:0}%" : "正在下载…")
+            : HasDownloaded ? $"已下载：{_downloadedPath}" : "";
 
-    /// <summary>开始一次新的下载（若之前下载过，保留旧路径直到新结果返回或开始后清空？开始后清空更直观）。</summary>
+    /// <summary>附件是否为可运行的安装包/安装程序（.exe/.msi/.msix 等）。</summary>
+    [JsonIgnore]
+    public bool IsInstallerFile => IsInstallerName(Name);
+
+    public static bool IsInstallerName(string? name)
+    {
+        var value = (name ?? "").Trim();
+        if (value.Length == 0) return false;
+        return value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+               value.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) ||
+               value.EndsWith(".msix", StringComparison.OrdinalIgnoreCase) ||
+               value.EndsWith(".msixbundle", StringComparison.OrdinalIgnoreCase) ||
+               value.EndsWith(".appx", StringComparison.OrdinalIgnoreCase) ||
+               value.EndsWith(".appxbundle", StringComparison.OrdinalIgnoreCase);
+    }
+
+    [JsonIgnore]
+    public bool CanOpenInstaller => HasDownloaded && IsInstallerFile;
+
+    [JsonIgnore]
+    public Visibility OpenInstallerVisibility => CanOpenInstaller ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>加入下载队列（尚未占用下载槽位），清空旧下载状态。</summary>
+    public void MarkQueued()
+    {
+        _isQueued = true;
+        _isDownloading = false;
+        _downloadProgress = 0;
+        _progressKnown = false;
+        _downloadedPath = "";
+        RaiseDownloadState();
+    }
+
+    /// <summary>占用下载槽位后开始真正的 HTTP 下载。</summary>
     public void BeginDownload()
     {
+        _isQueued = false;
         _isDownloading = true;
         _downloadProgress = 0;
         _progressKnown = false;
@@ -93,6 +136,7 @@ public sealed class ReleaseAsset : ObservableObject
     /// <summary>下载完成。</summary>
     public void CompleteDownload(string path)
     {
+        _isQueued = false;
         _isDownloading = false;
         _downloadProgress = 100;
         _progressKnown = true;
@@ -103,6 +147,7 @@ public sealed class ReleaseAsset : ObservableObject
     /// <summary>下载被取消或失败。</summary>
     public void CancelDownload()
     {
+        _isQueued = false;
         _isDownloading = false;
         _downloadProgress = 0;
         _progressKnown = false;
@@ -111,6 +156,7 @@ public sealed class ReleaseAsset : ObservableObject
 
     private void RaiseDownloadState()
     {
+        OnPropertyChanged(nameof(IsQueued));
         OnPropertyChanged(nameof(IsDownloading));
         OnPropertyChanged(nameof(DownloadProgress));
         OnPropertyChanged(nameof(IsIndeterminate));
@@ -122,6 +168,9 @@ public sealed class ReleaseAsset : ObservableObject
         OnPropertyChanged(nameof(DownloadButtonText));
         OnPropertyChanged(nameof(DownloadStateText));
         OnPropertyChanged(nameof(CanDownload));
+        OnPropertyChanged(nameof(IsInstallerFile));
+        OnPropertyChanged(nameof(CanOpenInstaller));
+        OnPropertyChanged(nameof(OpenInstallerVisibility));
     }
 
     // ── 展示辅助 ─────────────────────────────────────────────────

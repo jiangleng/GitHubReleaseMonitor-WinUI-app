@@ -19,6 +19,14 @@ public sealed class SettingsDialog : ContentDialog
     private readonly ToggleSwitch _startupSwitch;
     private readonly ToggleSwitch _syncLocalSwitch;
     private readonly ComboBox _closeActionBox;
+    private readonly ToggleSwitch _autoDownloadSwitch;
+    private readonly ToggleSwitch _autoOpenInstallerSwitch;
+    private readonly NumberBox _maxDownloadsBox;
+    private readonly ToggleSwitch _balloonSwitch;
+    private readonly ToggleSwitch _notifyNewVersionSwitch;
+    private readonly ToggleSwitch _notifyDownloadCompletedSwitch;
+    private readonly ToggleSwitch _notifyDownloadFailedSwitch;
+    private readonly ToggleSwitch _notifyCheckFailedSwitch;
     private readonly AppSettings _source;
 
     public AppSettings? Result { get; private set; }
@@ -100,6 +108,72 @@ public sealed class SettingsDialog : ContentDialog
             _ => 0,
         };
 
+        _autoDownloadSwitch = new ToggleSwitch
+        {
+            Header = "发现新版本后自动下载推荐附件",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.AutoDownloadRecommendedAssets,
+        };
+
+        _autoOpenInstallerSwitch = new ToggleSwitch
+        {
+            Header = "安装包下载完成后自动打开",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.AutoOpenInstallerAfterDownload,
+        };
+
+        _maxDownloadsBox = new NumberBox
+        {
+            Minimum = 1,
+            Maximum = 5,
+            SmallChange = 1,
+            LargeChange = 1,
+            Value = Math.Clamp(current.MaxConcurrentDownloads <= 0 ? 2 : current.MaxConcurrentDownloads, 1, 5),
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+        };
+
+        _balloonSwitch = new ToggleSwitch
+        {
+            Header = "发现新版本时显示系统托盘气泡提醒",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.EnableTrayBalloonAlerts,
+        };
+
+        _notifyNewVersionSwitch = new ToggleSwitch
+        {
+            Header = "发现新版本写入通知中心",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.NotifyOnNewVersion,
+        };
+
+        _notifyDownloadCompletedSwitch = new ToggleSwitch
+        {
+            Header = "下载完成写入通知中心",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.NotifyOnDownloadCompleted,
+        };
+
+        _notifyDownloadFailedSwitch = new ToggleSwitch
+        {
+            Header = "下载失败写入通知中心",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.NotifyOnDownloadFailed,
+        };
+
+        _notifyCheckFailedSwitch = new ToggleSwitch
+        {
+            Header = "项目检查失败写入通知中心",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.NotifyOnCheckFailed,
+        };
+
         var panel = new StackPanel { Spacing = 12, MinWidth = 420 };
 
         panel.Children.Add(Labeled(label: "GitHub Token", child: _tokenBox));
@@ -142,6 +216,32 @@ public sealed class SettingsDialog : ContentDialog
             TextWrapping = TextWrapping.Wrap,
         });
 
+        panel.Children.Add(SectionTitle("下载与安装包"));
+        panel.Children.Add(_autoDownloadSwitch);
+        panel.Children.Add(_autoOpenInstallerSwitch);
+        panel.Children.Add(Labeled(label: "最大同时下载数（1–5，其余下载排队等待）", child: _maxDownloadsBox));
+        panel.Children.Add(new TextBlock
+        {
+            Text = "推荐附件优先选择 Windows 安装包（.exe/.msi/.msix）；下载支持进度显示、排队与取消。安装包下载完成后可在附件行点击「打开安装包」一键运行，自动打开仅对 .exe/.msi/.msix 等安装包生效。",
+            FontSize = 11,
+            Foreground = HintBrush,
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        panel.Children.Add(SectionTitle("通知"));
+        panel.Children.Add(_balloonSwitch);
+        panel.Children.Add(_notifyNewVersionSwitch);
+        panel.Children.Add(_notifyDownloadCompletedSwitch);
+        panel.Children.Add(_notifyDownloadFailedSwitch);
+        panel.Children.Add(_notifyCheckFailedSwitch);
+        panel.Children.Add(new TextBlock
+        {
+            Text = "通知历史保存在本机，可在主窗口工具栏「通知」或菜单「帮助 → 通知中心」查看；未读数量显示在工具栏按钮上。关闭气泡提醒后仍可在通知中心查看新版本通知。",
+            FontSize = 11,
+            Foreground = HintBrush,
+            TextWrapping = TextWrapping.Wrap,
+        });
+
         panel.Children.Add(new TextBlock
         {
             Text = "AI 模型（用于翻译更新说明）请在主窗口工具栏「AI 模型」或菜单「AI → AI 模型配置...」中设置。",
@@ -178,10 +278,27 @@ public sealed class SettingsDialog : ContentDialog
         result.SyncLocalVersionsOnCheck = _syncLocalSwitch.IsOn;
         result.CloseWindowAction = AppSettings.NormalizeCloseWindowAction(
             (_closeActionBox.SelectedItem as ComboBoxItem)?.Tag as string);
+        result.AutoDownloadRecommendedAssets = _autoDownloadSwitch.IsOn;
+        result.AutoOpenInstallerAfterDownload = _autoOpenInstallerSwitch.IsOn;
+        var maxDownloads = double.IsNaN(_maxDownloadsBox.Value) ? 2 : (int)Math.Round(_maxDownloadsBox.Value);
+        result.MaxConcurrentDownloads = Math.Clamp(maxDownloads, 1, 5);
+        result.EnableTrayBalloonAlerts = _balloonSwitch.IsOn;
+        result.NotifyOnNewVersion = _notifyNewVersionSwitch.IsOn;
+        result.NotifyOnDownloadCompleted = _notifyDownloadCompletedSwitch.IsOn;
+        result.NotifyOnDownloadFailed = _notifyDownloadFailedSwitch.IsOn;
+        result.NotifyOnCheckFailed = _notifyCheckFailedSwitch.IsOn;
         Result = result;
 
         // 不取消，让对话框正常关闭
     }
+
+    private static TextBlock SectionTitle(string text) => new()
+    {
+        Text = text,
+        FontSize = 15,
+        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+        Margin = new Thickness(0, 8, 0, 0),
+    };
 
     private static StackPanel Labeled(string label, FrameworkElement child)
     {

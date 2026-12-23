@@ -24,6 +24,8 @@ public sealed partial class MainWindow : Window
     private readonly LocalSoftwareScanner _scanner;
     private readonly AssetDownloader _downloader = new();
     private readonly Dictionary<ReleaseAsset, CancellationTokenSource> _downloadCancellations = new();
+    private SemaphoreSlim _downloadSlots = new(2, 2);
+    private int _downloadSlotsCapacity = 2;
     private readonly DispatcherTimer _autoCheckTimer = new() { Interval = TimeSpan.FromMinutes(1) };
 
     private bool _isLoaded;
@@ -125,6 +127,7 @@ public sealed partial class MainWindow : Window
         InstallMinimizeHook();
 
         await ViewModel.InitializeAsync();
+        ConfigureDownloadSlotsIfIdle();
         RestartAutoCheckTimer();
         AppLog.Info($"自动检查已启动: 间隔={ViewModel.Settings.AutoCheckIntervalMinutes} 分钟, 启动检查={ViewModel.Settings.CheckOnStartup}");
 
@@ -136,6 +139,8 @@ public sealed partial class MainWindow : Window
             AppLog.Info("按设置启动后最小化到系统托盘");
             DispatcherQueue.TryEnqueue(() => HideToTray());
         }
+
+        await MaybeAutoDownloadRecommendedAssetsAsync();
     }
 
     private void ResizeToDefault()
@@ -376,7 +381,14 @@ public sealed partial class MainWindow : Window
     private async Task CheckAllAndNotifyAsync()
     {
         await ViewModel.CheckAllAsync();
+        await PostCheckAsync();
+    }
+
+    /// <summary>检查结束后的统一后处理：更新提醒写入通知中心/托盘气泡，并按需自动下载推荐附件。</summary>
+    private async Task PostCheckAsync()
+    {
         await NotifyPendingUpdatesAsync();
+        await MaybeAutoDownloadRecommendedAssetsAsync();
     }
 
     private sealed record UpdateNotice(ProjectItemViewModel Item, string Repo, string Tag);
@@ -409,6 +421,18 @@ public sealed partial class MainWindow : Window
             return false;
         }
 
+        var historyAdded = 0;
+        foreach (var p in pending)
+        {
+            var added = await ViewModel.AddNotificationAsync(
+                NotificationKinds.UpdateAvailable,
+                $"发现新版本：{p.Item.Name} {p.Tag}",
+                $"当前版本 {p.Item.CurrentVersionDisplay}，最新版本 {p.Tag}。点击“查看项目”可在详情页确认此版本。",
+                p.Item.Config.Id,
+                dedupKey: $"update:{p.Repo}@{p.Tag}");
+            if (added) historyAdded++;
+        }
+
         var shownNames = pending.Take(3).Select(p => $"{p.Item.Name} {p.Tag}").ToList();
         var names = string.Join("、", shownNames);
         if (pending.Count > shownNames.Count)
@@ -416,20 +440,32 @@ public sealed partial class MainWindow : Window
         var title = pending.Count == 1 ? "发现新版本" : $"发现 {pending.Count} 个新版本";
         var message = $"{names}\n点击通知查看并确认后，本版本不再提示。";
 
-        _balloonIsUpdateNotice = true;
-        _notificationTargetProjectId = pending[0].Item.Config.Id;
-        var ok = _tray.ShowBalloon(title, message);
-        if (!ok)
+        var bubbleEnabled = ViewModel.Settings.EnableTrayBalloonAlerts;
+        var ok = false;
+        if (bubbleEnabled)
+        {
+            _balloonIsUpdateNotice = true;
+            _notificationTargetProjectId = pending[0].Item.Config.Id;
+            ok = _tray.ShowBalloon(title, message);
+            if (!ok)
+            {
+                _balloonIsUpdateNotice = false;
+                AppLog.Warn("更新提醒托盘气泡弹出失败");
+            }
+        }
+        else
         {
             _balloonIsUpdateNotice = false;
-            AppLog.Warn("更新提醒托盘气泡弹出失败");
+            _notificationTargetProjectId = null;
+            AppLog.Info("托盘气泡提醒已关闭，更新提醒仅写入通知中心");
         }
 
+        var noticeHint = ok ? "右下角已提醒" : "已写入通知中心";
         ViewModel.SetStatus(pending.Count == 1
-            ? $"发现新版本: {pending[0].Item.Name} {pending[0].Tag}（右下角已提醒，点击通知可确认）"
-            : $"发现 {pending.Count} 个新版本（右下角已提醒，点击通知可确认）");
-        AppLog.Info($"更新提醒: 待确认={pending.Count}, 气泡={ok}, 项目={string.Join("; ", pending.Select(p => $"{p.Repo}@{p.Tag}"))}");
-        return ok;
+            ? $"发现新版本: {pending[0].Item.Name} {pending[0].Tag}（{noticeHint}，点击通知可确认）"
+            : $"发现 {pending.Count} 个新版本（{noticeHint}，点击通知可确认）");
+        AppLog.Info($"更新提醒: 待确认={pending.Count}, 新增历史通知={historyAdded}, 气泡={ok}, 气泡开关={bubbleEnabled}, 项目={string.Join("; ", pending.Select(p => $"{p.Repo}@{p.Tag}"))}");
+        return ok || historyAdded > 0;
     }
 
     private async void OnTrayBalloonClicked()
@@ -492,6 +528,7 @@ public sealed partial class MainWindow : Window
             foreach (var p in pending)
                 ViewModel.Settings.AcknowledgeUpdate(p.Repo, p.Tag);
             await ViewModel.SaveSettingsAsync();
+            await ViewModel.MarkUpdateNotificationsReadAsync(pending.Select(p => (p.Repo, p.Tag)));
 
             AppLog.Info($"更新提醒已确认: {string.Join("; ", pending.Select(p => $"{p.Repo}@{p.Tag}"))}");
             ViewModel.SetStatus(pending.Count == 1
@@ -506,9 +543,13 @@ public sealed partial class MainWindow : Window
 
     // ── 工具栏 / 菜单处理 ─────────────────────────────────────────
 
-    private async void OnCheckAllClick(object sender, RoutedEventArgs e) => await ViewModel.CheckAllAsync();
+    private async void OnCheckAllClick(object sender, RoutedEventArgs e) => await CheckAllAndNotifyAsync();
 
-    private async void OnCheckSelectedClick(object sender, RoutedEventArgs e) => await ViewModel.CheckSelectedAsync();
+    private async void OnCheckSelectedClick(object sender, RoutedEventArgs e)
+    {
+        await ViewModel.CheckSelectedAsync();
+        await PostCheckAsync();
+    }
 
     private async void OnAddProjectClick(object sender, RoutedEventArgs e) => await AddProjectAsync();
 
@@ -604,7 +645,7 @@ public sealed partial class MainWindow : Window
     private async void OnCheckAllShortcutInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         args.Handled = true;
-        await ViewModel.CheckAllAsync();
+        await CheckAllAndNotifyAsync();
     }
 
     private async void OnAddShortcutInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -637,6 +678,7 @@ public sealed partial class MainWindow : Window
         var item = ViewModel.AddProject(dialog.BuildConfig());
         await ViewModel.SaveProjectsAsync();
         await ViewModel.CheckSingleAsync(item);
+        await PostCheckAsync();
     }
 
     private async Task EditSelectedAsync()
@@ -691,6 +733,7 @@ public sealed partial class MainWindow : Window
         item.ApplyConfig(updated);
         await ViewModel.SaveProjectsAsync();
         await ViewModel.CheckSingleAsync(item);
+        await PostCheckAsync();
     }
 
     private async Task DeleteSelectedAsync()
@@ -722,7 +765,9 @@ public sealed partial class MainWindow : Window
 
         ViewModel.ApplySettings(dialog.Result);
         await ViewModel.SaveSettingsAsync();
+        ConfigureDownloadSlotsIfIdle();
         RestartAutoCheckTimer();
+        AppLog.Info($"设置已保存: 自动下载推荐附件={dialog.Result.AutoDownloadRecommendedAssets}, 下载后自动打开安装包={dialog.Result.AutoOpenInstallerAfterDownload}, 最大并发下载={dialog.Result.MaxConcurrentDownloads}, 托盘气泡={dialog.Result.EnableTrayBalloonAlerts}, 通知(新版本/下载完成/下载失败/检查失败)={dialog.Result.NotifyOnNewVersion}/{dialog.Result.NotifyOnDownloadCompleted}/{dialog.Result.NotifyOnDownloadFailed}/{dialog.Result.NotifyOnCheckFailed}");
 
         var startupOk = StartupManager.TryApply(dialog.Result.StartWithWindows, out var startupError);
         var interval = dialog.Result.AutoCheckIntervalMinutes;
@@ -732,6 +777,36 @@ public sealed partial class MainWindow : Window
         ViewModel.SetStatus(startupOk ? baseStatus : $"{baseStatus}；但开机启动项写入失败：{startupError}");
         if (!startupOk)
             await ShowMessageAsync("开机启动设置失败", $"无法更新当前用户启动项：{startupError}");
+    }
+
+    // ── 通知中心 ─────────────────────────────────────────────────
+
+    private async void OnNotificationsClick(object sender, RoutedEventArgs e) => await OpenNotificationsAsync();
+
+    private async Task OpenNotificationsAsync()
+    {
+        if (_dialogOpen) return;
+        var dialog = new NotificationsDialog(ViewModel.Notifications.ToList(), ViewModel.UnreadNotificationCount);
+        await ShowDialogAsync(dialog);
+
+        if (dialog.SelectedNotificationId is { } notificationId)
+        {
+            var notification = ViewModel.Notifications.FirstOrDefault(n => n.Id == notificationId);
+            if (notification is not null)
+                await ViewModel.MarkNotificationReadAsync(notification);
+        }
+
+        if (dialog.SelectedProjectId is { } projectId)
+        {
+            RestoreFromTray();
+            ViewModel.SelectProjectById(projectId);
+            AppLog.Info($"从通知中心查看项目: projectId={projectId}");
+        }
+
+        if (dialog.MarkAllReadRequested)
+            await ViewModel.MarkAllNotificationsReadAsync();
+        if (dialog.ClearRequested)
+            await ViewModel.ClearNotificationsAsync();
     }
 
     // ── AI 模型配置与更新说明翻译 ────────────────────────────────
@@ -858,6 +933,7 @@ public sealed partial class MainWindow : Window
                 ? $"已导入 {added.Count} 个项目（跳过 {skipped} 个已存在），正在检查更新..."
                 : $"已导入 {added.Count} 个项目，正在检查更新...");
             await ViewModel.CheckItemsAsync(added);
+            await PostCheckAsync();
         }
         catch (Exception ex)
         {
@@ -948,24 +1024,33 @@ public sealed partial class MainWindow : Window
 
     private async Task StartAssetDownloadAsync(ProjectItemViewModel item, ReleaseSnapshot release, ReleaseAsset asset)
     {
-        if (string.IsNullOrWhiteSpace(asset.BrowserDownloadUrl) || asset.IsDownloading) return;
-        if (_downloadCancellations.ContainsKey(asset)) return;
+        if (string.IsNullOrWhiteSpace(asset.BrowserDownloadUrl)) return;
+        if (asset.IsDownloading || asset.IsQueued || _downloadCancellations.ContainsKey(asset)) return;
 
         var cts = new CancellationTokenSource();
         _downloadCancellations[asset] = cts;
-        asset.BeginDownload();
-        ViewModel.SetStatus($"正在下载 {asset.Name} ...");
+        asset.MarkQueued();
+        ViewModel.SetStatus($"已加入下载队列: {asset.Name}（并发上限 {_downloadSlotsCapacity}）");
+        AppLog.Info($"下载入队: {item.Name} / {asset.Name}, 并发上限={_downloadSlotsCapacity}, 当前队列/活动={_downloadCancellations.Count}");
 
         var progress = new Progress<DownloadProgress>(p =>
         {
-            if (!_downloadCancellations.ContainsKey(asset)) return;
+            if (!_downloadCancellations.ContainsKey(asset) || !asset.IsDownloading) return;
             asset.ReportDownloadProgress(p.Percent);
             var percent = p.Percent is { } v ? $" {v:0}%" : "";
             ViewModel.SetStatus($"正在下载 {asset.Name}{percent}");
         });
 
+        var enteredSlot = false;
         try
         {
+            await _downloadSlots.WaitAsync(cts.Token);
+            enteredSlot = true;
+            cts.Token.ThrowIfCancellationRequested();
+
+            asset.BeginDownload();
+            ViewModel.SetStatus($"正在下载 {asset.Name} ...");
+
             var result = await _downloader.DownloadAsync(
                 asset.BrowserDownloadUrl,
                 item.Config.Owner,
@@ -981,23 +1066,162 @@ public sealed partial class MainWindow : Window
             {
                 asset.CompleteDownload(result.FilePath);
                 ViewModel.SetStatus($"下载完成: {result.FilePath}");
+                AppLog.Info($"附件下载完成: {item.Name} / {asset.Name}, 文件={result.FilePath}, 安装包={asset.IsInstallerFile}");
+
+                await ViewModel.AddNotificationAsync(
+                    NotificationKinds.DownloadCompleted,
+                    $"下载完成：{item.Name}",
+                    $"{asset.Name} 已保存到：{result.FilePath}",
+                    item.Config.Id);
+
+                if (ViewModel.Settings.AutoOpenInstallerAfterDownload && asset.IsInstallerFile)
+                {
+                    var launched = await LaunchInstallerAsync(asset, showErrorDialog: false);
+                    if (!launched)
+                    {
+                        await ViewModel.AddNotificationAsync(
+                            NotificationKinds.Info,
+                            $"无法自动打开安装包：{item.Name}",
+                            $"{asset.Name} 已下载，但自动启动安装包失败，请在详情页手动点击“打开安装包”。",
+                            item.Config.Id);
+                    }
+                }
             }
             else if (result.Canceled)
             {
                 asset.CancelDownload();
                 ViewModel.SetStatus($"已取消下载: {asset.Name}");
+                AppLog.Info($"附件下载已取消: {item.Name} / {asset.Name}");
             }
             else
             {
                 asset.CancelDownload();
                 ViewModel.SetStatus($"下载失败: {asset.Name} - {result.Error}");
+                AppLog.Warn($"附件下载失败: {item.Name} / {asset.Name}, error={result.Error}");
+                await ViewModel.AddNotificationAsync(
+                    NotificationKinds.DownloadFailed,
+                    $"下载失败：{item.Name}",
+                    $"{asset.Name}：{result.Error}",
+                    item.Config.Id);
                 await ShowMessageAsync("下载失败", $"下载 {asset.Name} 失败：{result.Error}");
             }
         }
+        catch (OperationCanceledException)
+        {
+            asset.CancelDownload();
+            ViewModel.SetStatus($"已取消下载: {asset.Name}");
+            AppLog.Info($"附件下载已取消（含排队中取消）: {item.Name} / {asset.Name}");
+        }
+        catch (Exception ex)
+        {
+            asset.CancelDownload();
+            ViewModel.SetStatus($"下载失败: {asset.Name} - {ex.Message}");
+            AppLog.Error("附件下载异常", ex);
+            await ViewModel.AddNotificationAsync(
+                NotificationKinds.DownloadFailed,
+                $"下载失败：{item.Name}",
+                $"{asset.Name}：{ex.Message}",
+                item.Config.Id);
+            await ShowMessageAsync("下载失败", $"下载 {asset.Name} 失败：{ex.Message}");
+        }
         finally
         {
+            if (enteredSlot)
+                _downloadSlots.Release();
             _downloadCancellations.Remove(asset);
             cts.Dispose();
+            ConfigureDownloadSlotsIfIdle();
+        }
+    }
+
+    /// <summary>更新下载并发数设置；仅在当前没有下载/排队任务时重新创建信号量。</summary>
+    private void ConfigureDownloadSlotsIfIdle()
+    {
+        if (_downloadCancellations.Count > 0) return;
+
+        var desired = Math.Clamp(ViewModel.Settings.MaxConcurrentDownloads <= 0 ? 2 : ViewModel.Settings.MaxConcurrentDownloads, 1, 5);
+        if (desired == _downloadSlotsCapacity) return;
+
+        try
+        {
+            _downloadSlots.Dispose();
+        }
+        catch { /* ignore */ }
+        _downloadSlots = new SemaphoreSlim(desired, desired);
+        _downloadSlotsCapacity = desired;
+        AppLog.Info($"下载并发数已应用: {desired}");
+    }
+
+    /// <summary>按设置自动下载所有待更新项目的推荐 Windows 安装包（受并发上限约束）。</summary>
+    private async Task MaybeAutoDownloadRecommendedAssetsAsync()
+    {
+        if (!ViewModel.Settings.AutoDownloadRecommendedAssets) return;
+
+        var targets = ViewModel.Projects
+            .Where(p => p.Status == UpdateStatus.UpdateAvailable &&
+                        p.LatestRelease is not null &&
+                        p.RecommendedAsset is { CanDownload: true, HasDownloaded: false })
+            .Select(p => (Item: p, Release: p.LatestRelease!, Asset: p.RecommendedAsset!))
+            .ToList();
+        if (targets.Count == 0) return;
+
+        AppLog.Info($"自动下载推荐附件: 项目数={targets.Count}, 并发上限={_downloadSlotsCapacity}");
+        try
+        {
+            await Task.WhenAll(targets.Select(t => StartAssetDownloadAsync(t.Item, t.Release, t.Asset)));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("自动下载推荐附件失败", ex);
+        }
+    }
+
+    private async void OnOpenInstallerClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ReleaseAsset asset }) return;
+        await LaunchInstallerAsync(asset, showErrorDialog: true);
+    }
+
+    /// <summary>启动已下载的安装包（.exe/.msi/.msix）。成功返回 true。</summary>
+    private async Task<bool> LaunchInstallerAsync(ReleaseAsset asset, bool showErrorDialog)
+    {
+        if (!asset.HasDownloaded || string.IsNullOrWhiteSpace(asset.DownloadedPath))
+        {
+            if (showErrorDialog)
+                await ShowMessageAsync("无法打开安装包", $"{asset.Name} 尚未下载完成，请先下载。");
+            return false;
+        }
+
+        if (!asset.IsInstallerFile)
+        {
+            if (showErrorDialog)
+                await ShowMessageAsync("无法自动打开", $"{asset.Name} 不是可运行的安装包（.exe/.msi/.msix）。\n\n请点击“打开位置”后手动解压或运行。");
+            return false;
+        }
+
+        var path = asset.DownloadedPath;
+        if (!File.Exists(path))
+        {
+            ViewModel.SetStatus($"安装包文件不存在: {asset.Name}");
+            if (showErrorDialog)
+                await ShowMessageAsync("无法打开安装包", $"文件不存在或已被移动：\n{path}");
+            return false;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
+            ViewModel.SetStatus($"正在打开安装包: {asset.Name}");
+            AppLog.Info($"打开安装包: {path}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ViewModel.SetStatus($"打开安装包失败: {asset.Name} - {ex.Message}");
+            AppLog.Error($"打开安装包失败: {path}", ex);
+            if (showErrorDialog)
+                await ShowMessageAsync("打开安装包失败", $"无法运行 {asset.Name}：{ex.Message}");
+            return false;
         }
     }
 

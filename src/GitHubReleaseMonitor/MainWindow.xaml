@@ -92,6 +92,11 @@
                 </MenuFlyoutItem>
             </MenuBarItem>
             <MenuBarItem Title="帮助">
+                <MenuFlyoutItem Text="通知中心" Click="OnNotificationsClick">
+                    <MenuFlyoutItem.Icon>
+                        <FontIcon Glyph="&#xEA8F;" />
+                    </MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="打开日志目录" Click="OnOpenLogFolderClick">
                     <MenuFlyoutItem.Icon>
                         <FontIcon Glyph="&#xE8B7;" />
@@ -216,6 +221,20 @@
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE8C8;" FontSize="14" />
                             <TextBlock Text="复制全部下载链接" />
+                        </StackPanel>
+                    </Button>
+
+                    <Border Width="1" Height="20" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Margin="6,0" />
+
+                    <Button
+                        x:Name="NotificationsButton"
+                        AutomationProperties.Name="{x:Bind ViewModel.NotificationButtonText, Mode=OneWay}"
+                        Style="{StaticResource ToolbarButtonStyle}"
+                        Click="OnNotificationsClick"
+                        ToolTipService.ToolTip="查看通知历史与未读提醒（未读数量显示在按钮上）">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xEA8F;" FontSize="14" />
+                            <TextBlock Text="{x:Bind ViewModel.NotificationButtonText, Mode=OneWay}" />
                         </StackPanel>
                     </Button>
 
@@ -633,6 +652,15 @@
                                                     <StackPanel Orientation="Horizontal" Spacing="6">
                                                         <FontIcon Glyph="&#xE8B7;" FontSize="13" />
                                                         <TextBlock Text="打开位置" />
+                                                    </StackPanel>
+                                                </Button>
+                                                <Button
+                                                    Click="OnOpenInstallerClick"
+                                                    Visibility="{x:Bind OpenInstallerVisibility, Mode=OneWay}"
+                                                    ToolTipService.ToolTip="一键运行已下载的安装包（.exe/.msi/.msix）">
+                                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                                        <FontIcon Glyph="&#xE7FC;" FontSize="13" />
+                                                        <TextBlock Text="打开安装包" />
                                                     </StackPanel>
                                                 </Button>
                                                 <Button
