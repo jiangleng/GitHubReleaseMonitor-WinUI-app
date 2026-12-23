@@ -206,6 +206,169 @@ public sealed class LocalSoftwareScanner
         return result;
     }
 
+    // ── 已添加项目的本地版本同步 ─────────────────────────────────
+
+    /// <summary>检测一个已添加项目在本机已安装软件中的当前版本。</summary>
+    public sealed record LocalVersionInfo(string RepoFullName, string Version, string SourcePath, string Evidence);
+
+    /// <summary>
+    /// 为已添加的项目检测本机已安装版本（不调用 GitHub 搜索）。
+    /// 优先读取导入时保存的本地路径（快速、可覆盖便携软件），
+    /// 未保存路径或路径失效的项目回退扫描注册表已安装程序与常见程序目录。
+    /// </summary>
+    public async Task<Dictionary<string, LocalVersionInfo>> DetectTrackedVersionsAsync(
+        IReadOnlyList<ProjectConfig> projects,
+        CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, LocalVersionInfo>(StringComparer.OrdinalIgnoreCase);
+        var byRepo = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in projects)
+        {
+            if (p is null || !GitHubService.TryParseRepo($"{p.Owner}/{p.Repo}", out var owner, out var repo)) continue;
+            byRepo[$"{owner}/{repo}"] = p;
+        }
+        if (byRepo.Count == 0) return result;
+
+        var trackedByName = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase);
+        foreach (var group in projects
+                     .Where(p => p is not null && NormalizeName(p.Name).Length > 0)
+                     .GroupBy(p => NormalizeName(p.Name), StringComparer.OrdinalIgnoreCase))
+        {
+            var list = group.ToList();
+            if (list.Count == 1 && GitHubService.TryParseRepo($"{list[0].Owner}/{list[0].Repo}", out _, out _))
+                trackedByName[group.Key] = list[0];
+        }
+
+        void Consider(ProjectConfig project, string? version, string sourcePath, string evidence, bool direct)
+        {
+            var clean = CleanVersion(version);
+            if (clean.Length == 0) return;
+            var key = $"{project.Owner}/{project.Repo}";
+            var info = new LocalVersionInfo(key, clean, sourcePath ?? "", evidence ?? "");
+            if (!result.TryGetValue(key, out var old) || VersionComparer.Compare(clean, old.Version) > 0)
+            {
+                if (direct || old is null) result[key] = info;
+                else if (old is not null && VersionComparer.Compare(clean, old.Version) > 0) result[key] = info;
+            }
+        }
+
+        // 1) 先用保存的本地路径直接读取版本（不扫描全盘）
+        var remaining = new List<ProjectConfig>();
+        foreach (var p in byRepo.Values)
+        {
+            ct.ThrowIfCancellationRequested();
+            var savedPath = NormalizeDirectory(p.LocalSourcePath);
+            if (savedPath.Length > 0 && Directory.Exists(savedPath))
+            {
+                var version = ProbeLocalVersion(savedPath, ct);
+                if (version.Length > 0)
+                {
+                    Consider(p, version, savedPath, "已保存的本地安装路径", direct: true);
+                    continue;
+                }
+            }
+            remaining.Add(p);
+        }
+        if (remaining.Count == 0) return result;
+
+        // 2) 回退扫描：注册表已安装程序 + 常见程序目录（仅识别，不联网）
+        var remainingByRepo = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase);
+        var remainingByName = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in remaining)
+        {
+            if (GitHubService.TryParseRepo($"{p.Owner}/{p.Repo}", out var owner, out var repo))
+                remainingByRepo[$"{owner}/{repo}"] = p;
+        }
+        foreach (var group in remaining
+                     .GroupBy(p => NormalizeName(p.Name), StringComparer.OrdinalIgnoreCase))
+        {
+            var list = group.ToList();
+            if (group.Key.Length > 0 && list.Count == 1) remainingByName[group.Key] = list[0];
+        }
+
+        var pendingMatches = new Dictionary<string, List<LocalVersionInfo>>(StringComparer.OrdinalIgnoreCase);
+        var directMatched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void EmitDirect(ScanCandidate candidate)
+        {
+            var key = $"{candidate.Owner}/{candidate.Repo}";
+            if (!remainingByRepo.ContainsKey(key)) return;
+            directMatched.Add(key);
+            Consider(remainingByRepo[key], candidate.LocalVersion, candidate.SourcePath, candidate.Evidence, direct: true);
+        }
+
+        void AddPending(string name, string version, string sourcePath, string evidence, bool prefer, string company = "")
+        {
+            var norm = NormalizeName(name);
+            if (norm.Length == 0 || !remainingByName.TryGetValue(norm, out var project)) return;
+            var cleanVersion = CleanVersion(version);
+            if (cleanVersion.Length == 0 && !string.IsNullOrWhiteSpace(sourcePath) && Directory.Exists(sourcePath))
+                cleanVersion = ProbeLocalVersion(sourcePath, ct);
+            if (cleanVersion.Length == 0) return;
+            var key = $"{project.Owner}/{project.Repo}";
+            if (!pendingMatches.TryGetValue(key, out var list))
+            {
+                list = new List<LocalVersionInfo>();
+                pendingMatches[key] = list;
+            }
+            list.Add(new LocalVersionInfo(key, cleanVersion, sourcePath ?? "", evidence ?? ""));
+        }
+
+        await Task.Run(() =>
+        {
+            try { ScanInstalledPrograms(EmitDirect, AddPending, ct); }
+            catch (OperationCanceledException) { throw; }
+            catch { /* 扫描失败不影响检查流程 */ }
+            try { ScanCommonProgramDirs(EmitDirect, AddPending, ct); }
+            catch (OperationCanceledException) { throw; }
+            catch { /* 扫描失败不影响检查流程 */ }
+        }, ct).ConfigureAwait(false);
+
+        // 名称匹配仅在项目没有直接命中仓库证据时作为兜底，并取最高版本
+        foreach (var kv in pendingMatches)
+        {
+            if (directMatched.Contains(kv.Key) || result.ContainsKey(kv.Key)) continue;
+            var best = kv.Value
+                .OrderByDescending(v => v.Version, Comparer<string>.Create((a, b) => VersionComparer.Compare(a, b)))
+                .ThenByDescending(v => string.IsNullOrWhiteSpace(v.SourcePath) ? 0 : 1)
+                .First();
+            result[kv.Key] = best;
+        }
+
+        return result;
+    }
+
+    /// <summary>从本地安装目录读取当前安装的版本（优先 Electron/package.json，再回退 exe 文件版本）。</summary>
+    private static string ProbeLocalVersion(string dir, CancellationToken ct)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return "";
+            ct.ThrowIfCancellationRequested();
+            var candidates = new[]
+            {
+                TryReadPackageJsonVersion(Path.Combine(dir, "resources", "app", "package.json")),
+                TryReadPackageJsonVersion(Path.Combine(dir, "package.json")),
+                TryReadElectronInfo(dir, ct)?.Version,
+                TryReadExeFromDirectory(dir, 2, ct)?.Version,
+            };
+            foreach (var candidate in candidates)
+            {
+                var clean = CleanVersion(candidate);
+                if (clean.Length > 0) return clean;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // 忽略无法读取的目录
+        }
+        return "";
+    }
+
     // ── GitHub 搜索匹配待识别软件 ─────────────────────────────────────
 
     private async Task SearchPendingAsync(

@@ -20,6 +20,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly SettingsStore _settingsStore;
     private readonly AiTranslationService _translator = new();
     private readonly TranslationCacheStore _translationCache = new();
+    private readonly LocalSoftwareScanner _localScanner;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
 
     public ObservableCollection<ProjectItemViewModel> Projects { get; } = new();
@@ -41,6 +42,7 @@ public sealed partial class MainViewModel : ObservableObject
         _github = github;
         _projectStore = projectStore;
         _settingsStore = settingsStore;
+        _localScanner = new LocalSoftwareScanner(github);
     }
 
     // ── 绑定到工具栏 / 空状态显隐的布尔属性 ───────────────────────
@@ -346,6 +348,11 @@ public sealed partial class MainViewModel : ObservableObject
 
         try
         {
+            // 检查前先同步本机已安装软件的版本：本地软件升级后自动把“当前版本”提升到本机版本
+            var synced = await SyncLocalVersionsAsync(items);
+            if (synced > 0)
+                StatusText = $"{startMessage}（已同步 {synced} 个本地版本）";
+
             using var semaphore = new SemaphoreSlim(MaxConcurrentChecks);
             var token = Settings.GitHubToken;
 
@@ -375,6 +382,53 @@ public sealed partial class MainViewModel : ObservableObject
             UpdateStatusForSingle(items[0]);
         else
             UpdateStatusAfterBatch();
+    }
+
+    /// <summary>
+    /// 检测本机已安装软件版本，并把它同步到已添加项目的当前版本（仅当本机版本更新或当前版本无效时）。
+    /// 同步后会把 LocalSourcePath 记录到项目配置，后续检查直接读取该路径，避免重复全盘扫描。
+    /// </summary>
+    private async Task<int> SyncLocalVersionsAsync(IReadOnlyList<ProjectItemViewModel> items)
+    {
+        if (items.Count == 0) return 0;
+        try
+        {
+            var matches = await _localScanner.DetectTrackedVersionsAsync(items.Select(i => i.Config).ToList());
+            var synced = 0;
+            foreach (var item in items)
+            {
+                if (!matches.TryGetValue(item.Config.RepoFullName, out var match)) continue;
+                var local = match.Version?.Trim() ?? "";
+                if (!VersionComparer.IsValid(local)) continue;
+
+                if (!string.IsNullOrWhiteSpace(match.SourcePath) &&
+                    !string.Equals(item.Config.LocalSourcePath, match.SourcePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    item.Config.LocalSourcePath = match.SourcePath;
+                }
+
+                var current = item.Config.CurrentVersion?.Trim() ?? "";
+                var currentValid = VersionComparer.IsValid(current);
+                var shouldUpdate = !currentValid || VersionComparer.IsNewer(local, current);
+                if (!shouldUpdate)
+                {
+                    if (currentValid && VersionComparer.Compare(local, current) < 0)
+                        AppLog.Info($"本地版本未同步（本机版本较旧）: {item.Name} ({item.RepoFullName}) 当前记录={current}, 本机={local}, 路径={match.SourcePath}");
+                    continue;
+                }
+
+                var old = item.CurrentVersion;
+                item.CurrentVersion = local;
+                synced++;
+                AppLog.Info($"本地版本同步: {item.Name} ({item.RepoFullName}) {old} -> {local}, 依据={match.Evidence}, 路径={match.SourcePath}");
+            }
+            return synced;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"同步本地软件版本失败: {ex.Message}");
+            return 0;
+        }
     }
 
     private async Task CheckItemAsync(ProjectItemViewModel item, string? token, CancellationToken ct)

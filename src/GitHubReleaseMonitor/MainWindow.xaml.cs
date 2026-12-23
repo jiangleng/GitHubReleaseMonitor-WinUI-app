@@ -644,12 +644,14 @@ public sealed partial class MainWindow : Window
             updated.ETag = null;
             updated.CachedRelease = null;
             updated.LastCheckedAt = null;
+            updated.LocalSourcePath = null;
         }
         else
         {
             updated.ETag = existing.ETag;
             updated.CachedRelease = existing.CachedRelease;
             updated.LastCheckedAt = existing.LastCheckedAt;
+            updated.LocalSourcePath = existing.LocalSourcePath;
         }
 
         item.ApplyConfig(updated);
@@ -796,6 +798,7 @@ public sealed partial class MainWindow : Window
                     Owner = candidate.Owner,
                     Repo = candidate.Repo,
                     CurrentVersion = candidate.LocalVersion,
+                    LocalSourcePath = string.IsNullOrWhiteSpace(candidate.SourcePath) ? null : candidate.SourcePath,
                     IncludePrerelease = dialog.IncludePrerelease,
                 };
                 added.Add(ViewModel.AddProject(config));
