@@ -42,6 +42,9 @@ public sealed class ProjectConfig
     /// <summary>上一次请求返回的 ETag，用于 If-None-Match 条件请求节省 API 配额。</summary>
     public string? ETag { get; set; }
 
+    /// <summary>上一次响应返回的 Last-Modified，用于 If-Modified-Since 条件请求。</summary>
+    public string? LastModified { get; set; }
+
     /// <summary>最近一次成功获取到的 Release 快照。</summary>
     public ReleaseSnapshot? CachedRelease { get; set; }
 

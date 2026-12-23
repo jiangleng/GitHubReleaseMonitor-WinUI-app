@@ -8,6 +8,13 @@ using GitHubReleaseMonitor.Models;
 
 namespace GitHubReleaseMonitor.Services;
 
+public sealed class GitHubRateLimit
+{
+    public int? Remaining { get; init; }
+    public int? Limit { get; init; }
+    public DateTimeOffset? ResetAt { get; init; }
+}
+
 public sealed class ReleaseFetchResult
 {
     public ReleaseSnapshot? Release { get; init; }
@@ -17,7 +24,12 @@ public sealed class ReleaseFetchResult
 
     public string? ETag { get; init; }
 
+    public string? LastModified { get; init; }
+
     public string? Error { get; init; }
+
+    /// <summary>本次响应头中的 GitHub API 配额信息（若返回）。</summary>
+    public GitHubRateLimit? RateLimit { get; init; }
 
     public bool Success => Error is null;
 }
@@ -211,6 +223,7 @@ public sealed class GitHubService
     /// <param name="includePrerelease">true 时从 /releases 列表中取最新（含 Pre-release）；false 时调用 /releases/latest。</param>
     /// <param name="etag">上次响应的 ETag，作为 If-None-Match 发送，命中 304 时返回 NotModified。</param>
     /// <param name="apiBaseUrl">GitHub API 地址，默认 https://api.github.com。</param>
+    /// <param name="lastModified">上次响应的 Last-Modified，作为 If-Modified-Since 发送。</param>
     public async Task<ReleaseFetchResult> FetchLatestReleaseAsync(
         string owner,
         string repo,
@@ -218,7 +231,8 @@ public sealed class GitHubService
         string? etag,
         string? token,
         CancellationToken ct = default,
-        string? apiBaseUrl = null)
+        string? apiBaseUrl = null,
+        string? lastModified = null)
     {
         var path = includePrerelease
             ? $"repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/releases?per_page=10"
@@ -236,6 +250,8 @@ public sealed class GitHubService
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
                 if (!string.IsNullOrWhiteSpace(etag))
                     request.Headers.TryAddWithoutValidation("If-None-Match", etag);
+                if (!string.IsNullOrWhiteSpace(lastModified))
+                    request.Headers.TryAddWithoutValidation("If-Modified-Since", lastModified);
                 return request;
             }, ct, search: false, description).ConfigureAwait(false);
 
@@ -244,14 +260,28 @@ public sealed class GitHubService
 
             using (response)
             {
+                var rateLimit = ReadRateLimit(response);
+                var lastModifiedHeader = response.Content.Headers.LastModified?.ToString("R");
+                if (string.IsNullOrWhiteSpace(lastModifiedHeader) &&
+                    response.Headers.TryGetValues("Last-Modified", out var lastModifiedValues))
+                    lastModifiedHeader = lastModifiedValues.FirstOrDefault();
+
                 if (response.StatusCode == HttpStatusCode.NotModified)
-                    return new ReleaseFetchResult { NotModified = true, ETag = etag };
+                {
+                    return new ReleaseFetchResult
+                    {
+                        NotModified = true,
+                        ETag = etag,
+                        LastModified = lastModifiedHeader ?? lastModified,
+                        RateLimit = rateLimit,
+                    };
+                }
 
                 if (!response.IsSuccessStatusCode)
                 {
                     var error = DescribeHttpError(response, owner, repo);
                     AppLog.Warn($"GitHub 获取 {owner}/{repo} 失败：{error}");
-                    return new ReleaseFetchResult { Error = error };
+                    return new ReleaseFetchResult { Error = error, RateLimit = rateLimit };
                 }
 
                 await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -263,7 +293,7 @@ public sealed class GitHubService
                         .ConfigureAwait(false);
                     var release = list?.FirstOrDefault(r => !r.Draft);
                     if (release is null)
-                        return new ReleaseFetchResult { Error = "该仓库没有可用的 Release" };
+                        return new ReleaseFetchResult { Error = "该仓库没有可用的 Release", RateLimit = rateLimit };
                     snapshot = release.ToSnapshot();
                 }
                 else
@@ -271,7 +301,7 @@ public sealed class GitHubService
                     var dto = await JsonSerializer.DeserializeAsync<GitHubReleaseDto>(stream, JsonOptions, ct)
                         .ConfigureAwait(false);
                     if (dto is null)
-                        return new ReleaseFetchResult { Error = "GitHub 返回了空响应" };
+                        return new ReleaseFetchResult { Error = "GitHub 返回了空响应", RateLimit = rateLimit };
                     snapshot = dto.ToSnapshot();
                 }
 
@@ -279,6 +309,8 @@ public sealed class GitHubService
                 {
                     Release = snapshot,
                     ETag = response.Headers.ETag?.ToString(),
+                    LastModified = lastModifiedHeader,
+                    RateLimit = rateLimit,
                 };
             }
         }
@@ -385,6 +417,28 @@ public sealed class GitHubService
             default:
                 return $"GitHub 搜索失败（HTTP {(int)response.StatusCode}）";
         }
+    }
+
+    private static GitHubRateLimit? ReadRateLimit(HttpResponseMessage response)
+    {
+        static int? ReadInt(HttpResponseMessage r, string name)
+        {
+            if (!r.Headers.TryGetValues(name, out var values)) return null;
+            return int.TryParse(values.FirstOrDefault(), out var value) ? value : null;
+        }
+
+        var remaining = ReadInt(response, "X-RateLimit-Remaining");
+        var limit = ReadInt(response, "X-RateLimit-Limit");
+        DateTimeOffset? resetAt = null;
+        if (response.Headers.TryGetValues("X-RateLimit-Reset", out var resetValues) &&
+            long.TryParse(resetValues.FirstOrDefault(), out var unix))
+        {
+            try { resetAt = DateTimeOffset.FromUnixTimeSeconds(unix); }
+            catch { /* 忽略非法重置时间 */ }
+        }
+
+        if (remaining is null && limit is null && resetAt is null) return null;
+        return new GitHubRateLimit { Remaining = remaining, Limit = limit, ResetAt = resetAt };
     }
 
     private static string DescribeHttpError(HttpResponseMessage response, string owner, string repo)

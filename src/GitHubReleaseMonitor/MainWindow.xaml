@@ -729,6 +729,7 @@
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock
                     Text="{x:Bind ViewModel.StatusText, Mode=OneWay}"
@@ -736,8 +737,18 @@
                     TextTrimming="CharacterEllipsis"
                     VerticalAlignment="Center"
                     ToolTipService.ToolTip="{x:Bind ViewModel.StatusText, Mode=OneWay}" />
-                <ProgressRing
+                <TextBlock
                     Grid.Column="1"
+                    Text="{x:Bind ViewModel.RateLimitText, Mode=OneWay}"
+                    Visibility="{x:Bind ViewModel.RateLimitVisibility, Mode=OneWay}"
+                    FontSize="11"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    VerticalAlignment="Center"
+                    TextTrimming="CharacterEllipsis"
+                    MaxWidth="360"
+                    ToolTipService.ToolTip="{x:Bind ViewModel.RateLimitText, Mode=OneWay}" />
+                <ProgressRing
+                    Grid.Column="2"
                     IsActive="{x:Bind ViewModel.IsCheckingAll, Mode=OneWay}"
                     Visibility="{x:Bind ViewModel.IsCheckingAllVisibility, Mode=OneWay}"
                     Width="14"

@@ -38,6 +38,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     /// <summary>0=全部，1=有新版本，2=已忽略，3=检查失败，4=已是最新版本。</summary>
     [ObservableProperty] private int _filterIndex;
+    [ObservableProperty] private string _rateLimitText = "";
 
     public MainViewModel()
         : this(new GitHubService(), new ProjectStore(), new SettingsStore())
@@ -67,6 +68,8 @@ public sealed partial class MainViewModel : ObservableObject
         : HasFilter
             ? "当前搜索或筛选没有匹配结果，请调整条件或点击“清除”。"
             : "请在左侧选择一个项目查看详情。";
+
+    public Visibility RateLimitVisibility => string.IsNullOrWhiteSpace(RateLimitText) ? Visibility.Collapsed : Visibility.Visible;
 
     // 供 XAML 直接绑定的 Visibility 属性（Window 根 x:Bind 无法使用 Converter 查找根）
     public Visibility HasSelectionVisibility => HasSelection ? Visibility.Visible : Visibility.Collapsed;
@@ -378,6 +381,8 @@ public sealed partial class MainViewModel : ObservableObject
         RefreshSummary();
     }
 
+    partial void OnRateLimitTextChanged(string value) => OnPropertyChanged(nameof(RateLimitVisibility));
+
     // ── 项目增删与持久化 ──────────────────────────────────────────
 
     public ProjectItemViewModel AddProject(ProjectConfig config)
@@ -666,7 +671,11 @@ public sealed partial class MainViewModel : ObservableObject
                 item.Config.ETag,
                 token,
                 ct,
-                apiBaseUrl: Settings.GitHubApiBaseUrl);
+                apiBaseUrl: Settings.GitHubApiBaseUrl,
+                lastModified: item.Config.LastModified);
+
+            if (result.RateLimit is not null)
+                ApplyRateLimit(result.RateLimit);
 
             if (result.Error is not null)
             {
@@ -679,13 +688,17 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 // 赋值会同步 Config.CachedRelease 并重新计算更新状态
                 item.LatestRelease = result.Release;
-                item.Config.ETag = result.ETag;
             }
             else
             {
                 // 304：沿用本地缓存，只需重新比较版本
                 item.RecalculateStatus();
             }
+
+            if (!string.IsNullOrWhiteSpace(result.ETag))
+                item.Config.ETag = result.ETag;
+            if (!string.IsNullOrWhiteSpace(result.LastModified))
+                item.Config.LastModified = result.LastModified;
 
             item.LastCheckedAt = DateTimeOffset.Now;
 
@@ -697,6 +710,17 @@ public sealed partial class MainViewModel : ObservableObject
         {
             item.IsChecking = false;
         }
+    }
+
+    private void ApplyRateLimit(GitHubRateLimit rateLimit)
+    {
+        if (rateLimit.Remaining is null && rateLimit.Limit is null && rateLimit.ResetAt is null) return;
+        var remaining = rateLimit.Remaining?.ToString() ?? "?";
+        var limit = rateLimit.Limit?.ToString() ?? "?";
+        var reset = rateLimit.ResetAt is { } t ? $"，{t.ToLocalTime():HH:mm} 重置" : "";
+        RateLimitText = $"GitHub API 配额: {remaining}/{limit}{reset}";
+        if (rateLimit.Remaining == 0)
+            AppLog.Warn($"GitHub API 配额已耗尽: remaining=0, limit={limit}, resetAt={rateLimit.ResetAt:O}");
     }
 
     // ── 状态栏汇总文本 ────────────────────────────────────────────
