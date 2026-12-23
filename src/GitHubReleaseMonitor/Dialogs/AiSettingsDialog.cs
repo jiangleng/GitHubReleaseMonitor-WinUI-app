@@ -44,6 +44,11 @@ public sealed class AiSettingsDialog : ContentDialog
     private readonly ComboBox _modelsBox;
     private readonly TextBlock _modelsInfo;
     private readonly ComboBox _languageBox;
+    private readonly NumberBox _concurrencyBox;
+    private readonly TextBox _customPromptBox;
+    private readonly Button _clearCacheButton;
+    private readonly TextBlock _clearCacheInfo;
+    private readonly Func<Task<int>>? _clearCache;
     private readonly TextBlock _presetHint;
     private readonly TextBlock _testResult;
     private readonly TextBlock _errorText;
@@ -56,9 +61,10 @@ public sealed class AiSettingsDialog : ContentDialog
 
     public AppSettings? Result { get; private set; }
 
-    public AiSettingsDialog(AppSettings current)
+    public AiSettingsDialog(AppSettings current, Func<Task<int>>? clearCache = null)
     {
         _source = current;
+        _clearCache = clearCache;
         Title = "AI 模型配置";
         PrimaryButtonText = "保存";
         CloseButtonText = "取消";
@@ -141,6 +147,41 @@ public sealed class AiSettingsDialog : ContentDialog
             SelectedItem = languages.First(l => string.Equals(l, target, StringComparison.OrdinalIgnoreCase)),
         };
 
+        _concurrencyBox = new NumberBox
+        {
+            Minimum = 1,
+            Maximum = 6,
+            SmallChange = 1,
+            LargeChange = 2,
+            Value = current.AiMaxConcurrency <= 0 ? 3 : Math.Clamp(current.AiMaxConcurrency, 1, 6),
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+        };
+
+        _customPromptBox = new TextBox
+        {
+            Text = current.AiCustomPrompt ?? "",
+            PlaceholderText = "可选：附加翻译要求，例如保留产品名不译、使用特定术语表、语气简洁等",
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 64,
+            MaxLength = 2000,
+        };
+
+        _clearCacheButton = new Button
+        {
+            Content = "清空翻译缓存",
+            IsEnabled = clearCache is not null,
+        };
+        _clearCacheButton.Click += OnClearCacheClick;
+
+        _clearCacheInfo = new TextBlock
+        {
+            FontSize = 11,
+            Foreground = HintBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Text = "译文按「项目 + Release 版本 + 目标语言」缓存到本机 translation-cache.json；清空后下次翻译会重新请求模型。",
+        };
+
         _presetHint = new TextBlock
         {
             FontSize = 11,
@@ -179,6 +220,15 @@ public sealed class AiSettingsDialog : ContentDialog
         panel.Children.Add(Labeled("模型名称", modelRow));
         panel.Children.Add(modelsPanel);
         panel.Children.Add(Labeled("翻译目标语言", _languageBox));
+        panel.Children.Add(Labeled("并行翻译并发数（1–6，默认 3；越高越快但可能触发接口限流）", _concurrencyBox));
+        panel.Children.Add(Labeled("附加翻译要求（可选）", _customPromptBox));
+        panel.Children.Add(new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            Children = { _clearCacheButton },
+        });
+        panel.Children.Add(_clearCacheInfo);
         panel.Children.Add(_presetHint);
         panel.Children.Add(new TextBlock
         {
@@ -193,7 +243,7 @@ public sealed class AiSettingsDialog : ContentDialog
         Content = new ScrollViewer
         {
             Content = panel,
-            MaxHeight = 560,
+            MaxHeight = 620,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
@@ -351,6 +401,9 @@ public sealed class AiSettingsDialog : ContentDialog
         result.AiApiKey = _apiKeyBox.Password.Trim();
         result.AiModel = _modelBox.Text.Trim();
         result.AiTargetLanguage = _languageBox.SelectedItem as string ?? "简体中文";
+        var concurrency = double.IsNaN(_concurrencyBox.Value) ? 3 : (int)Math.Round(_concurrencyBox.Value);
+        result.AiMaxConcurrency = Math.Clamp(concurrency, 1, 6);
+        result.AiCustomPrompt = (_customPromptBox.Text ?? "").Trim();
         return result;
     }
 
@@ -378,6 +431,28 @@ public sealed class AiSettingsDialog : ContentDialog
 
         _errorText.Visibility = Visibility.Collapsed;
         Result = BuildSettings();
+    }
+
+    private async void OnClearCacheClick(object sender, RoutedEventArgs e)
+    {
+        if (_clearCache is null) return;
+        _clearCacheButton.IsEnabled = false;
+        _clearCacheInfo.Text = "正在清空翻译缓存...";
+        try
+        {
+            var removed = await _clearCache();
+            if (_closed) return;
+            _clearCacheInfo.Text = $"已清空翻译缓存：移除 {removed} 条记录。";
+        }
+        catch (Exception ex)
+        {
+            if (_closed) return;
+            _clearCacheInfo.Text = $"清空翻译缓存失败：{ex.Message}";
+        }
+        finally
+        {
+            if (!_closed) _clearCacheButton.IsEnabled = true;
+        }
     }
 
     private async void OnTestClick(object sender, RoutedEventArgs e)

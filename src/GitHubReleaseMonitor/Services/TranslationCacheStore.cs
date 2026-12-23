@@ -120,6 +120,48 @@ public sealed class TranslationCacheStore
         }
     }
 
+    /// <summary>当前缓存条目数（会先加载缓存文件）。</summary>
+    public async Task<int> GetCountAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await EnsureLoadedLockedAsync(ct).ConfigureAwait(false);
+            return _entries.Count;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>清空全部翻译缓存，返回清除的条目数。</summary>
+    public async Task<int> ClearAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await EnsureLoadedLockedAsync(ct).ConfigureAwait(false);
+            var removed = _entries.Count;
+            _entries.Clear();
+            try
+            {
+                if (File.Exists(FilePath)) File.Delete(FilePath);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"删除翻译缓存文件失败，改为写入空缓存: {ex.Message}");
+                await SaveLockedAsync(ct).ConfigureAwait(false);
+            }
+            AppLog.Info($"已清空翻译缓存: 移除 {removed} 条, 文件={FilePath}");
+            return removed;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async Task EnsureLoadedLockedAsync(CancellationToken ct)
     {
         if (_loaded) return;

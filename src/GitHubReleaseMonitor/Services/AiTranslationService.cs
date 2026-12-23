@@ -24,7 +24,6 @@ public sealed class AiTranslationService
 {
     private const int MaxChunkChars = 7000;
     private const int MaxTotalChars = 42000;
-    private const int MaxConcurrency = 3;
     private const int RequestTimeoutSeconds = 120;
     private const int StreamTimeoutSeconds = 300;
     private const int StreamReportThrottleMs = 250;
@@ -68,6 +67,11 @@ public sealed class AiTranslationService
             "1. 完整保留 Markdown 结构（标题、列表、代码块、表格、链接、HTML 标签等），不要增删条目；\n" +
             "2. 代码、命令、文件路径、URL、版本号、产品名和作者名保持原样，不要翻译；\n" +
             "3. 不要添加原文没有的内容；只输出译文本身，不要输出解释、前言或代码围栏。";
+        var customPrompt = (settings.AiCustomPrompt ?? "").Trim();
+        if (customPrompt.Length > 0)
+        {
+            systemPrompt += "\n4. 用户附加要求（必须遵守）：\n" + customPrompt;
+        }
 
         var chunks = SplitChunks(markdown);
         var results = new string[chunks.Count];
@@ -77,10 +81,11 @@ public sealed class AiTranslationService
         var sync = new object();
         var completedChunks = 0;
         long lastPartialTick = 0;
-        var concurrency = Math.Min(MaxConcurrency, chunks.Count);
+        var maxConcurrency = Math.Clamp(settings.AiMaxConcurrency <= 0 ? 3 : settings.AiMaxConcurrency, 1, 6);
+        var concurrency = Math.Min(maxConcurrency, chunks.Count);
         var stopwatch = Stopwatch.StartNew();
 
-        AppLog.Info($"AI 翻译开始: chars={markdown.Length}, chunks={chunks.Count}, concurrency={concurrency}, model={model}, target={target}, endpoint={SafeEndpoint(settings.AiBaseUrl)}");
+        AppLog.Info($"AI 翻译开始: chars={markdown.Length}, chunks={chunks.Count}, concurrency={concurrency}, model={model}, target={target}, endpoint={SafeEndpoint(settings.AiBaseUrl)}, customPromptChars={customPrompt.Length}");
 
         void ReportPartial(bool force)
         {
@@ -129,9 +134,29 @@ public sealed class AiTranslationService
                         ? $"正在并行翻译 {chunks.Count} 段（并发 {concurrency}，模型 {model}）..."
                         : $"正在翻译更新说明（流式，模型 {model}）...");
 
-                var raw = await RequestChatStreamingAsync(
-                    settings, systemPrompt, chunks[index], index, chunks.Count,
-                    delta => OnDelta(index, delta), linkedCts.Token).ConfigureAwait(false);
+                // 单段失败（超时/网络/5xx/空响应等瞬态错误）最多重试 2 次；重试前清空该段已接收的半截内容
+                const int maxChunkAttempts = 3;
+                string raw = "";
+                for (var attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        lock (sync) { buffers[index].Clear(); }
+                        ReportPartial(force: true);
+                        raw = await RequestChatStreamingAsync(
+                            settings, systemPrompt, chunks[index], index, chunks.Count,
+                            delta => OnDelta(index, delta), linkedCts.Token).ConfigureAwait(false);
+                        break;
+                    }
+                    catch (Exception ex) when (attempt < maxChunkAttempts && !linkedCts.IsCancellationRequested &&
+                                               IsRetryableTranslationError(ex))
+                    {
+                        var delay = TimeSpan.FromMilliseconds(700 * attempt);
+                        AppLog.Warn($"AI 分段翻译失败，{delay.TotalMilliseconds:0}ms 后重试（第 {index + 1}/{chunks.Count} 段，第 {attempt}/{maxChunkAttempts - 1} 次重试）：{ex.Message}");
+                        progress?.Report($"第 {index + 1}/{chunks.Count} 段翻译失败，{delay.TotalSeconds:0.0}s 后重试（第 {attempt} 次）…");
+                        await Task.Delay(delay, linkedCts.Token).ConfigureAwait(false);
+                    }
+                }
 
                 var cleaned = StripOuterCodeFence(raw.Trim());
                 results[index] = cleaned;
@@ -550,6 +575,23 @@ public sealed class AiTranslationService
             AppLog.Warn($"AI 分段请求失败: {chunkLabel}, elapsed={stopwatch.ElapsedMilliseconds}ms, error={ex.Message}");
             throw;
         }
+    }
+
+    /// <summary>判断分段翻译错误是否值得重试（超时、网络、限流、5xx、空/无法解析响应等；配置错误不重试）。</summary>
+    private static bool IsRetryableTranslationError(Exception ex)
+    {
+        if (ex is not InvalidOperationException) return false;
+        var msg = ex.Message;
+        if (msg.Contains("API Key", StringComparison.Ordinal) ||
+            msg.Contains("未启用", StringComparison.Ordinal) ||
+            msg.Contains("未填写", StringComparison.Ordinal) ||
+            msg.Contains("无效", StringComparison.Ordinal) ||
+            msg.Contains("不存在", StringComparison.Ordinal) ||
+            msg.Contains("没有访问权限", StringComparison.Ordinal) ||
+            msg.Contains("请求被拒绝", StringComparison.Ordinal) ||
+            msg.Contains("不符合", StringComparison.Ordinal))
+            return false;
+        return true;
     }
 
     private static string ParseChatContent(string body)
