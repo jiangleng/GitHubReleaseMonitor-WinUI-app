@@ -78,6 +78,8 @@ public sealed class SettingsStore
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
     public string FilePath { get; }
 
     public SettingsStore(string? filePath = null) => FilePath = filePath ?? AppPaths.SettingsFile;
@@ -114,6 +116,7 @@ public sealed class SettingsStore
                 : settings.AiTargetLanguage.Trim();
             settings.AiMaxConcurrency = Math.Clamp(settings.AiMaxConcurrency <= 0 ? 3 : settings.AiMaxConcurrency, 1, 6);
             settings.AiCustomPrompt ??= "";
+            settings.AiGlossary ??= "";
             return settings;
         }
         catch (Exception)
@@ -136,17 +139,34 @@ public sealed class SettingsStore
 
     public async Task SaveAsync(AppSettings settings)
     {
+        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
             settings.SettingsVersion = AppSettings.CurrentSettingsVersion;
             settings.AcknowledgedUpdates = NormalizeAcknowledgedUpdates(settings.AcknowledgedUpdates);
+            settings.GitHubApiBaseUrl = string.IsNullOrWhiteSpace(settings.GitHubApiBaseUrl)
+                ? "https://api.github.com"
+                : settings.GitHubApiBaseUrl.Trim().TrimEnd('/');
+            settings.AiTargetLanguage = string.IsNullOrWhiteSpace(settings.AiTargetLanguage)
+                ? "简体中文"
+                : settings.AiTargetLanguage.Trim();
+            settings.AiMaxConcurrency = Math.Clamp(settings.AiMaxConcurrency <= 0 ? 3 : settings.AiMaxConcurrency, 1, 6);
+            settings.AiCustomPrompt ??= "";
+            settings.AiGlossary ??= "";
             var json = JsonSerializer.Serialize(settings, JsonOptions);
-            await File.WriteAllTextAsync(FilePath, json).ConfigureAwait(false);
+            // 原子写入，避免写入中断导致设置文件损坏
+            var temp = FilePath + ".tmp";
+            await File.WriteAllTextAsync(temp, json).ConfigureAwait(false);
+            File.Move(temp, FilePath, overwrite: true);
         }
         catch (Exception)
         {
             // 保存设置失败不应导致崩溃
+        }
+        finally
+        {
+            _gate.Release();
         }
     }
 }
