@@ -106,13 +106,13 @@ public sealed partial class MainViewModel : ObservableObject
         if (item.IsTranslating) return;
         if (!item.HasOriginalBody)
         {
-            SetStatus($"{item.Name} 暂无可翻译的更新说明");
+            SetTranslationStatus(item, $"{item.Name} 暂无可翻译的更新说明", forceWhenIdle: true);
             return;
         }
 
         if (!IsAiConfigured)
         {
-            SetStatus("尚未配置 AI 模型，请先完成 AI 模型配置");
+            SetTranslationStatus(item, "尚未配置 AI 模型，请先完成 AI 模型配置", forceWhenIdle: true);
             return;
         }
 
@@ -135,7 +135,7 @@ public sealed partial class MainViewModel : ObservableObject
                         string.Equals(item.LatestRelease?.TagName?.Trim(), tag, StringComparison.Ordinal))
                     {
                         item.ApplyTranslation(cached);
-                        SetStatus($"已从缓存加载 AI 译文: {item.Name}（{target}）");
+                        SetTranslationStatus(item, $"已从缓存加载 AI 译文: {item.Name}（{target}）", forceWhenIdle: true);
                         AppLog.Info($"AI 翻译缓存命中: {repo}@{tag}, target={target}, chars={cached.Length}");
                         return;
                     }
@@ -153,11 +153,11 @@ public sealed partial class MainViewModel : ObservableObject
 
         item.BeginTranslation();
         var stopwatch = Stopwatch.StartNew();
-        SetStatus($"正在使用 {model} 翻译「{item.Name}」的更新说明（流式）...");
+        SetTranslationStatus(item, $"正在使用 {model} 翻译「{item.Name}」的更新说明（流式）...");
 
         try
         {
-            var progress = new Progress<string>(message => SetStatus(message));
+            var progress = new Progress<string>(message => SetTranslationStatus(item, message));
             var partial = new Progress<TranslationPartial>(p =>
                 item.UpdateTranslationProgress(p.PartialText, p.CompletedChunks, p.TotalChunks, p.ReceivedChars));
             var translated = await _translator.TranslateAsync(
@@ -170,13 +170,13 @@ public sealed partial class MainViewModel : ObservableObject
                 AppLog.Info($"AI 译文已写入缓存: {repo}@{tag}, target={target}, chars={translated.Length}");
             }
 
-            SetStatus($"AI 翻译完成: {item.Name}（模型 {model}，耗时 {stopwatch.Elapsed.TotalSeconds:0.0}s）");
+            SetTranslationStatus(item, $"AI 翻译完成: {item.Name}（模型 {model}，耗时 {stopwatch.Elapsed.TotalSeconds:0.0}s）", forceWhenIdle: true);
             AppLog.Info($"AI 翻译完成: {repo}@{tag}, elapsed={stopwatch.ElapsedMilliseconds}ms, chars={translated.Length}");
         }
         catch (Exception ex)
         {
             item.FailTranslation(ex.Message);
-            SetStatus($"AI 翻译失败: {ex.Message}");
+            SetTranslationStatus(item, $"AI 翻译失败: {item.Name}: {ex.Message}", forceWhenIdle: true);
             AppLog.Warn($"AI 翻译失败: {repo}@{tag}, elapsed={stopwatch.ElapsedMilliseconds}ms, error={ex.Message}");
         }
         finally
@@ -213,7 +213,36 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public void SetStatus(string text) => StatusText = text;
+    /// <summary>记录当前状态栏文字对应的后台翻译项目，用于切换项目时清理过期进度。</summary>
+    private ProjectItemViewModel? _translationStatusItem;
+
+    public void SetStatus(string text)
+    {
+        _translationStatusItem = null;
+        StatusText = text;
+    }
+
+    private void ShowTranslationStatus(ProjectItemViewModel item, string text)
+    {
+        _translationStatusItem = item;
+        StatusText = text;
+    }
+
+    /// <summary>
+    /// 翻译状态只在用户正看着对应项目时更新状态栏，避免后台项目的进度覆盖当前查看项目的状态。
+    /// 完成/失败等结果（forceWhenIdle）可在当前项目未翻译时提示，但不打断正在进行的翻译。
+    /// </summary>
+    private void SetTranslationStatus(ProjectItemViewModel item, string text, bool forceWhenIdle = false)
+    {
+        if (ReferenceEquals(SelectedProject, item))
+        {
+            ShowTranslationStatus(item, text);
+            return;
+        }
+
+        if (forceWhenIdle && !(SelectedProject?.IsTranslating ?? false))
+            ShowTranslationStatus(item, text);
+    }
 
     public void RefreshSummary()
     {
@@ -461,7 +490,18 @@ public sealed partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(CanCheckSelected));
 
         if (value is not null)
+        {
+            if (value.IsTranslating)
+            {
+                ShowTranslationStatus(value, $"正在使用 {Settings.AiModel.Trim()} 翻译「{value.Name}」的更新说明（流式）...");
+            }
+            else if (_translationStatusItem is not null && !ReferenceEquals(_translationStatusItem, value))
+            {
+                // 离开正在翻译的项目时，立即清掉它遗留在状态栏里的进度文字
+                SetStatus($"已切换到「{value.Name}」");
+            }
             _ = TryLoadCachedTranslationAsync(value);
+        }
     }
 
     partial void OnIsCheckingAllChanged(bool value)

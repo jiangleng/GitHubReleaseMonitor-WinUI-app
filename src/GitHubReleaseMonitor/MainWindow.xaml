@@ -294,8 +294,8 @@
 
                                 <ProgressRing
                                     Grid.Column="2"
-                                    IsActive="{x:Bind IsChecking, Mode=OneWay}"
-                                    Visibility="{x:Bind IsCheckingVisibility, Mode=OneWay}"
+                                    IsActive="{x:Bind IsBusy, Mode=OneWay}"
+                                    Visibility="{x:Bind IsBusyVisibility, Mode=OneWay}"
                                     Width="14"
                                     Height="14"
                                     VerticalAlignment="Center" />
@@ -305,6 +305,12 @@
                                     Orientation="Horizontal"
                                     Spacing="4"
                                     VerticalAlignment="Center">
+                                    <TextBlock
+                                        Text="翻译中"
+                                        FontSize="10"
+                                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                        VerticalAlignment="Center"
+                                        Visibility="{x:Bind IsTranslatingVisibility, Mode=OneWay}" />
                                     <Border
                                         Background="#33FF8C00"
                                         CornerRadius="3"

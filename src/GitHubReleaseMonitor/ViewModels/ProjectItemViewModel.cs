@@ -78,6 +78,11 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     // XAML 直接绑定 Visibility，避免 Window 根 x:Bind 使用 Converter 的已知限制
     public Visibility IsCheckingVisibility => IsChecking ? Visibility.Visible : Visibility.Collapsed;
 
+    /// <summary>列表中的忙碌指示：正在检查更新或正在 AI 翻译。</summary>
+    public bool IsBusy => IsChecking || IsTranslating;
+
+    public Visibility IsBusyVisibility => IsBusy ? Visibility.Visible : Visibility.Collapsed;
+
     public Visibility HasErrorVisibility => HasError ? Visibility.Visible : Visibility.Collapsed;
 
     public Visibility HasNoAssetsVisibility => HasNoAssets ? Visibility.Visible : Visibility.Collapsed;
@@ -228,6 +233,8 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         OnPropertyChanged(nameof(HasTranslation));
         OnPropertyChanged(nameof(HasTranslationVisibility));
         OnPropertyChanged(nameof(IsTranslatingVisibility));
+        OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(IsBusyVisibility));
         OnPropertyChanged(nameof(HasTranslationError));
         OnPropertyChanged(nameof(TranslationErrorVisibility));
         OnPropertyChanged(nameof(IsShowingTranslation));
@@ -438,7 +445,12 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         OnPropertyChanged(nameof(HasErrorVisibility));
     }
 
-    partial void OnIsCheckingChanged(bool value) => OnPropertyChanged(nameof(IsCheckingVisibility));
+    partial void OnIsCheckingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(IsCheckingVisibility));
+        OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(IsBusyVisibility));
+    }
 
     partial void OnStatusChanged(UpdateStatus value) => RaiseStatusProperties();
 }
