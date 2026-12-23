@@ -275,7 +275,9 @@ public sealed partial class MainViewModel : ObservableObject
             ? $"检查失败: {item.Name} - {item.ErrorMessage}, 检查时间: {time}"
             : item.Status switch
             {
-                UpdateStatus.UpdateAvailable => $"发现新版本: {item.Name} {tag}, 检查时间: {time}",
+                UpdateStatus.UpdateAvailable => item.IsPrerelease
+                    ? $"发现预发布版本: {item.Name} {tag}, 检查时间: {time}"
+                    : $"发现新版本: {item.Name} {tag}, 检查时间: {time}",
                 UpdateStatus.UpToDate => $"已是最新版本: {item.Name} {item.CurrentVersion}, 检查时间: {time}",
                 UpdateStatus.AheadOfLatest => $"当前版本高于最新发布: {item.Name} {item.CurrentVersion} > {tag}, 检查时间: {time}",
                 _ => $"检查完成: {item.Name} {tag}, 检查时间: {time}",
@@ -294,8 +296,14 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (updated.Count > 0)
         {
-            var names = string.Join("、", updated.Select(p => $"{p.Name} {p.LatestRelease?.TagName}".Trim()));
-            StatusText = $"发现新版本: {names}, 检查时间: {time}";
+            var stable = updated.Where(p => !p.IsPrerelease).ToList();
+            var prereleases = updated.Where(p => p.IsPrerelease).ToList();
+            var parts = new List<string>();
+            if (stable.Count > 0)
+                parts.Add($"发现新版本: {string.Join("、", stable.Select(p => $"{p.Name} {p.LatestRelease?.TagName}".Trim()))}");
+            if (prereleases.Count > 0)
+                parts.Add($"发现预发布版本: {string.Join("、", prereleases.Select(p => $"{p.Name} {p.LatestRelease?.TagName}".Trim()))}");
+            StatusText = $"{string.Join("；", parts)}, 检查时间: {time}";
         }
         else if (errors.Count > 0)
         {

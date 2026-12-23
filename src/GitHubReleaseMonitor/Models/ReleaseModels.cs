@@ -1,12 +1,15 @@
 using System.Globalization;
 using System.Text.Json.Serialization;
+using CommunityToolkit.Mvvm.ComponentModel;
+using Microsoft.UI.Xaml;
 
 namespace GitHubReleaseMonitor.Models;
 
 /// <summary>
 /// Release 中的一个下载附件（与 GitHub API 字段对应，同时用于本地缓存持久化）。
+/// 下载状态属于运行期 UI 状态，不会被序列化。
 /// </summary>
-public sealed class ReleaseAsset
+public sealed class ReleaseAsset : ObservableObject
 {
     [JsonPropertyName("name")]
     public string Name { get; set; } = "";
@@ -22,6 +25,102 @@ public sealed class ReleaseAsset
 
     [JsonPropertyName("browser_download_url")]
     public string BrowserDownloadUrl { get; set; } = "";
+
+    // ── 运行期下载状态（不序列化） ─────────────────────────────────
+
+    private bool _isDownloading;
+    private double _downloadProgress;
+    private bool _progressKnown;
+    private string _downloadedPath = "";
+
+    /// <summary>是否正在下载该附件。</summary>
+    [JsonIgnore] public bool IsDownloading => _isDownloading;
+
+    /// <summary>下载进度（0~100）；未知时为 0（配合 IsIndeterminate）。</summary>
+    [JsonIgnore] public double DownloadProgress => _downloadProgress;
+
+    /// <summary>本次下载完成后的本地完整路径；未下载时为空。</summary>
+    [JsonIgnore] public string DownloadedPath => _downloadedPath;
+
+    [JsonIgnore] public bool HasDownloaded => _downloadedPath.Length > 0;
+
+    [JsonIgnore] public bool CanDownload => !_isDownloading && !string.IsNullOrWhiteSpace(BrowserDownloadUrl);
+
+    [JsonIgnore] public bool IsIndeterminate => _isDownloading && !_progressKnown;
+
+    [JsonIgnore] public Visibility IsDownloadingVisibility => _isDownloading ? Visibility.Visible : Visibility.Collapsed;
+
+    [JsonIgnore] public Visibility DownloadedVisibility => HasDownloaded ? Visibility.Visible : Visibility.Collapsed;
+
+    [JsonIgnore] public Visibility DownloadStateVisibility =>
+        _isDownloading || HasDownloaded ? Visibility.Visible : Visibility.Collapsed;
+
+    [JsonIgnore] public string DownloadButtonText => _isDownloading
+        ? (_progressKnown ? $"下载中 {_downloadProgress:0}%" : "下载中…")
+        : HasDownloaded ? "重新下载" : "下载";
+
+    [JsonIgnore] public string DownloadStateText => _isDownloading
+        ? (_progressKnown ? $"正在下载… {_downloadProgress:0}%" : "正在下载…")
+        : HasDownloaded ? $"已下载：{_downloadedPath}" : "";
+
+    /// <summary>开始一次新的下载（若之前下载过，保留旧路径直到新结果返回或开始后清空？开始后清空更直观）。</summary>
+    public void BeginDownload()
+    {
+        _isDownloading = true;
+        _downloadProgress = 0;
+        _progressKnown = false;
+        _downloadedPath = "";
+        RaiseDownloadState();
+    }
+
+    /// <summary>更新下载进度。percent 为 null 表示总大小未知，显示不确定进度条。</summary>
+    public void ReportDownloadProgress(double? percent)
+    {
+        if (!_isDownloading) return;
+
+        _progressKnown = percent is not null;
+        _downloadProgress = percent is { } p ? Math.Clamp(p, 0, 100) : 0;
+        OnPropertyChanged(nameof(DownloadProgress));
+        OnPropertyChanged(nameof(IsIndeterminate));
+        OnPropertyChanged(nameof(DownloadButtonText));
+        OnPropertyChanged(nameof(DownloadStateText));
+    }
+
+    /// <summary>下载完成。</summary>
+    public void CompleteDownload(string path)
+    {
+        _isDownloading = false;
+        _downloadProgress = 100;
+        _progressKnown = true;
+        _downloadedPath = path;
+        RaiseDownloadState();
+    }
+
+    /// <summary>下载被取消或失败。</summary>
+    public void CancelDownload()
+    {
+        _isDownloading = false;
+        _downloadProgress = 0;
+        _progressKnown = false;
+        RaiseDownloadState();
+    }
+
+    private void RaiseDownloadState()
+    {
+        OnPropertyChanged(nameof(IsDownloading));
+        OnPropertyChanged(nameof(DownloadProgress));
+        OnPropertyChanged(nameof(IsIndeterminate));
+        OnPropertyChanged(nameof(IsDownloadingVisibility));
+        OnPropertyChanged(nameof(HasDownloaded));
+        OnPropertyChanged(nameof(DownloadedVisibility));
+        OnPropertyChanged(nameof(DownloadStateVisibility));
+        OnPropertyChanged(nameof(DownloadedPath));
+        OnPropertyChanged(nameof(DownloadButtonText));
+        OnPropertyChanged(nameof(DownloadStateText));
+        OnPropertyChanged(nameof(CanDownload));
+    }
+
+    // ── 展示辅助 ─────────────────────────────────────────────────
 
     [JsonIgnore]
     public string SizeDisplay => $"大小: {FormatSize(Size)}";

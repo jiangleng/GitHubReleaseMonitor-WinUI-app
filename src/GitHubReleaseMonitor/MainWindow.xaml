@@ -273,12 +273,29 @@
                                     Height="14"
                                     VerticalAlignment="Center" />
 
-                                <TextBlock
+                                <StackPanel
                                     Grid.Column="3"
-                                    Text="{x:Bind CurrentVersionDisplay, Mode=OneWay}"
-                                    FontSize="12"
-                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                    VerticalAlignment="Center" />
+                                    Orientation="Horizontal"
+                                    Spacing="4"
+                                    VerticalAlignment="Center">
+                                    <Border
+                                        Background="#33FF8C00"
+                                        CornerRadius="3"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center"
+                                        Visibility="{x:Bind IsPrereleaseVisibility, Mode=OneWay}">
+                                        <TextBlock
+                                            Text="Pre"
+                                            FontSize="9"
+                                            FontWeight="SemiBold"
+                                            Foreground="#C46A00" />
+                                    </Border>
+                                    <TextBlock
+                                        Text="{x:Bind CurrentVersionDisplay, Mode=OneWay}"
+                                        FontSize="12"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+                                </StackPanel>
                             </Grid>
                         </DataTemplate>
                     </ListView.ItemTemplate>
@@ -361,6 +378,15 @@
                             Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                     </StackPanel>
 
+                    <!-- 预发布版本提示 -->
+                    <InfoBar
+                        IsOpen="True"
+                        IsClosable="False"
+                        Severity="Warning"
+                        Title="这是预发布版本 (Pre-release)"
+                        Message="最新发布为预发布版本，可能不稳定或包含未完成的功能。可在“编辑项目”中关闭“包含预发布版本 (Pre-release)”。"
+                        Visibility="{x:Bind ViewModel.SelectedProject.IsPrereleaseVisibility, Mode=OneWay}" />
+
                     <!-- 打开 Release 页面 + 已升级到最新版本 -->
                     <StackPanel Orientation="Horizontal" Spacing="20">
                         <HyperlinkButton
@@ -440,17 +466,58 @@
                                                     FontSize="12"
                                                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                     TextWrapping="Wrap" />
+                                                <ProgressBar
+                                                    Maximum="100"
+                                                    Value="{x:Bind DownloadProgress, Mode=OneWay}"
+                                                    IsIndeterminate="{x:Bind IsIndeterminate, Mode=OneWay}"
+                                                    Visibility="{x:Bind IsDownloadingVisibility, Mode=OneWay}"
+                                                    MinWidth="160"
+                                                    Margin="0,4,0,2" />
+                                                <TextBlock
+                                                    Text="{x:Bind DownloadStateText, Mode=OneWay}"
+                                                    Visibility="{x:Bind DownloadStateVisibility, Mode=OneWay}"
+                                                    FontSize="11"
+                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                    TextTrimming="CharacterEllipsis" />
                                             </StackPanel>
-                                            <Button
+                                            <StackPanel
                                                 Grid.Column="1"
-                                                VerticalAlignment="Center"
-                                                Click="OnCopyAssetClick"
-                                                ToolTipService.ToolTip="复制该文件的下载链接">
-                                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <FontIcon Glyph="&#xE8C8;" FontSize="13" />
-                                                    <TextBlock Text="复制" />
-                                                </StackPanel>
-                                            </Button>
+                                                Orientation="Horizontal"
+                                                Spacing="6"
+                                                VerticalAlignment="Center">
+                                                <Button
+                                                    Click="OnDownloadAssetClick"
+                                                    IsEnabled="{x:Bind CanDownload, Mode=OneWay}"
+                                                    ToolTipService.ToolTip="下载该文件到“下载\GitHubReleaseMonitor”目录">
+                                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                                        <FontIcon Glyph="&#xE896;" FontSize="13" />
+                                                        <TextBlock Text="{x:Bind DownloadButtonText, Mode=OneWay}" />
+                                                    </StackPanel>
+                                                </Button>
+                                                <Button
+                                                    Click="OnCancelDownloadClick"
+                                                    Visibility="{x:Bind IsDownloadingVisibility, Mode=OneWay}"
+                                                    ToolTipService.ToolTip="取消下载">
+                                                    <FontIcon Glyph="&#xE711;" FontSize="13" />
+                                                </Button>
+                                                <Button
+                                                    Click="OnOpenDownloadFolderClick"
+                                                    Visibility="{x:Bind DownloadedVisibility, Mode=OneWay}"
+                                                    ToolTipService.ToolTip="在资源管理器中显示已下载的文件">
+                                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                                        <FontIcon Glyph="&#xE8B7;" FontSize="13" />
+                                                        <TextBlock Text="打开位置" />
+                                                    </StackPanel>
+                                                </Button>
+                                                <Button
+                                                    Click="OnCopyAssetClick"
+                                                    ToolTipService.ToolTip="复制该文件的下载链接">
+                                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                                        <FontIcon Glyph="&#xE8C8;" FontSize="13" />
+                                                        <TextBlock Text="复制" />
+                                                    </StackPanel>
+                                                </Button>
+                                            </StackPanel>
                                         </Grid>
                                     </Border>
                                 </DataTemplate>

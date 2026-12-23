@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using GitHubReleaseMonitor.Dialogs;
 using GitHubReleaseMonitor.Models;
@@ -21,6 +22,8 @@ public sealed partial class MainWindow : Window
     private readonly ProjectStore _projectStore = new();
     private readonly SettingsStore _settingsStore = new();
     private readonly LocalSoftwareScanner _scanner;
+    private readonly AssetDownloader _downloader = new();
+    private readonly Dictionary<ReleaseAsset, CancellationTokenSource> _downloadCancellations = new();
     private readonly DispatcherTimer _autoCheckTimer = new() { Interval = TimeSpan.FromMinutes(1) };
 
     private bool _isLoaded;
@@ -36,6 +39,7 @@ public sealed partial class MainWindow : Window
 
         _autoCheckTimer.Tick += OnAutoCheckTimerTick;
         RootGrid.Loaded += OnRootLoaded;
+        Closed += (_, _) => CancelAllDownloads();
     }
 
     // ── 启动 ─────────────────────────────────────────────────────
@@ -328,7 +332,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            var dialog = new ScanResultsDialog(result.Candidates, result.Warnings);
+            var dialog = new ScanResultsDialog(result.Candidates, result.Warnings, options.IncludePrerelease);
             await ShowDialogAsync(dialog);
             var selected = dialog.SelectedCandidates;
             if (selected.Count == 0)
@@ -347,7 +351,7 @@ public sealed partial class MainWindow : Window
                     Owner = candidate.Owner,
                     Repo = candidate.Repo,
                     CurrentVersion = candidate.LocalVersion,
-                    IncludePrerelease = false,
+                    IncludePrerelease = dialog.IncludePrerelease,
                 };
                 added.Add(ViewModel.AddProject(config));
             }
@@ -411,6 +415,115 @@ public sealed partial class MainWindow : Window
             CopyToClipboard(asset.BrowserDownloadUrl);
             ViewModel.SetStatus($"已复制下载链接: {asset.Name}");
         }
+    }
+
+    // ── 附件下载 ─────────────────────────────────────────────────
+
+    private async void OnDownloadAssetClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ReleaseAsset asset }) return;
+        var item = ViewModel.SelectedProject;
+        if (item?.LatestRelease is not { } release) return;
+        if (string.IsNullOrWhiteSpace(asset.BrowserDownloadUrl) || asset.IsDownloading) return;
+        if (_downloadCancellations.ContainsKey(asset)) return;
+
+        var cts = new CancellationTokenSource();
+        _downloadCancellations[asset] = cts;
+        asset.BeginDownload();
+        ViewModel.SetStatus($"正在下载 {asset.Name} ...");
+
+        var progress = new Progress<DownloadProgress>(p =>
+        {
+            if (!_downloadCancellations.ContainsKey(asset)) return;
+            asset.ReportDownloadProgress(p.Percent);
+            var percent = p.Percent is { } v ? $" {v:0}%" : "";
+            ViewModel.SetStatus($"正在下载 {asset.Name}{percent}");
+        });
+
+        try
+        {
+            var result = await _downloader.DownloadAsync(
+                asset.BrowserDownloadUrl,
+                item.Config.Owner,
+                item.Config.Repo,
+                release.TagName,
+                asset.Name,
+                ViewModel.Settings.GitHubToken,
+                progress,
+                cts.Token);
+
+            if (result.FilePath is not null)
+            {
+                asset.CompleteDownload(result.FilePath);
+                ViewModel.SetStatus($"下载完成: {result.FilePath}");
+            }
+            else if (result.Canceled)
+            {
+                asset.CancelDownload();
+                ViewModel.SetStatus($"已取消下载: {asset.Name}");
+            }
+            else
+            {
+                asset.CancelDownload();
+                ViewModel.SetStatus($"下载失败: {asset.Name} - {result.Error}");
+                await ShowMessageAsync("下载失败", $"下载 {asset.Name} 失败：{result.Error}");
+            }
+        }
+        finally
+        {
+            _downloadCancellations.Remove(asset);
+            cts.Dispose();
+        }
+    }
+
+    private void OnCancelDownloadClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ReleaseAsset asset } &&
+            _downloadCancellations.TryGetValue(asset, out var cts))
+        {
+            cts.Cancel();
+            ViewModel.SetStatus($"正在取消下载: {asset.Name}");
+        }
+    }
+
+    private void OnOpenDownloadFolderClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ReleaseAsset asset } || !asset.HasDownloaded) return;
+
+        try
+        {
+            if (File.Exists(asset.DownloadedPath))
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{asset.DownloadedPath}\"") { UseShellExecute = true });
+                return;
+            }
+
+            var folder = Path.GetDirectoryName(asset.DownloadedPath);
+            if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\"") { UseShellExecute = true });
+            else
+                ViewModel.SetStatus("文件已被移动或删除，无法打开所在位置");
+        }
+        catch (Exception ex)
+        {
+            ViewModel.SetStatus($"打开下载位置失败: {ex.Message}");
+        }
+    }
+
+    private void CancelAllDownloads()
+    {
+        foreach (var cts in _downloadCancellations.Values.ToList())
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+                // 忽略取消时的异常
+            }
+        }
+        _downloadCancellations.Clear();
     }
 
     private void OnOpenReleasePageClick(object sender, RoutedEventArgs e)

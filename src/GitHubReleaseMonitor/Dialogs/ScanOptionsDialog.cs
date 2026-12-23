@@ -45,6 +45,11 @@ public sealed class ScanOptionsDialog : ContentDialog
         Content = "对未识别的软件调用 GitHub 仓库搜索（按名称匹配）",
         IsChecked = true,
     };
+    private readonly CheckBox _prereleaseBox = new()
+    {
+        Content = "导入后监控预发布版本 (Pre-release)",
+        IsChecked = false,
+    };
     private readonly TextBlock _errorText = new()
     {
         Foreground = ErrorBrush,
@@ -109,6 +114,15 @@ public sealed class ScanOptionsDialog : ContentDialog
         panel.Children.Add(_customBox);
         panel.Children.Add(_customSection);
         panel.Children.Add(_searchBox);
+        panel.Children.Add(new TextBlock
+        {
+            Text = "默认只监控正式版本；开启后导入的项目会把预发布版本 (Pre-release) 也作为最新版提示，可随时在“编辑项目”中修改。",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = HintBrush,
+            FontSize = 12,
+            Margin = new Thickness(28, -6, 0, 0),
+        });
+        panel.Children.Add(_prereleaseBox);
         panel.Children.Add(hint);
         panel.Children.Add(_errorText);
         Content = panel;
@@ -225,6 +239,7 @@ public sealed class ScanOptionsDialog : ContentDialog
             CustomDirectories = dirs,
             MaxDepth = (_depthBox.SelectedIndex < 0 ? 1 : _depthBox.SelectedIndex) + 1,
             UseGitHubSearch = _searchBox.IsChecked == true,
+            IncludePrerelease = _prereleaseBox.IsChecked == true,
         };
         args.Cancel = false;
     }

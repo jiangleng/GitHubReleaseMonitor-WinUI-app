@@ -31,6 +31,9 @@ public sealed class ScanOptions
 
     /// <summary>对未能直接识别的软件调用 GitHub 仓库搜索进行匹配。</summary>
     public bool UseGitHubSearch { get; set; } = true;
+
+    /// <summary>导入的项目是否包含预发布版本 (Pre-release)。默认 false，仅监控正式版本。</summary>
+    public bool IncludePrerelease { get; set; }
 }
 
 /// <summary>一次本地扫描的完整结果。</summary>

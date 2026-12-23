@@ -13,6 +13,8 @@
 | 「打开 Release 发布页面」链接 | `HyperlinkButton` → 系统默认浏览器 |
 | 发现新版本后一键提升当前版本 | 详情页按钮「更新当前版本为 <tag>」（仅 `UpdateAvailable` 时显示），确认后写入 `CurrentVersion` 并持久化，状态转为绿「已是最新版本」（只改版本号，不下载文件；也可用「编辑项目」手动改版本） |
 | 下载文件卡片（名称、大小、下载次数、更新时间、复制按钮） | `ItemsControl` + 卡片 `Border`；「复制」复制该附件 `browser_download_url` |
+| 检查更新后一键下载 / 打开 Release（新增） | 附件卡片提供「下载 / 取消 / 打开位置」按钮（进度条 + 状态文字），`AssetDownloader` 后台下载到 `%UserProfile%\Downloads\GitHubReleaseMonitor\<owner>_<repo>\<tag>\`；同时保留「打开Release发布页面」链接 |
+| 区别对待 Pre-release（新增） | Release 标记为 pre-release 时：列表项显示「Pre」徽章（同时保留预发布版本号，便于与正式版区分）、详情页显示黄色提示条、状态文字为「发现预发布版本!」；每项目 `IncludePrerelease` 开关控制是否纳入预发布版，扫描选项与扫描结果对话框均提供该开关（默认关闭，仅监控正式版） |
 | 复制全部下载链接 | 工具栏按钮，复制所有附件链接（每行一个） |
 | 更新说明（Markdown 渲染） | 自研 `MarkdownTextBlock`（标题/段落/粗斜体/行内代码/链接/代码块/引用/列表/分割线/表格） |
 | 立即检查更新 / 检查选中项目 / 添加 / 编辑 / 删除 / 设置 | 工具栏按钮 + 「文件」菜单 + 快捷键（F5 / Ctrl+N / F2 / Delete） |
@@ -39,13 +41,14 @@ src/GitHubReleaseMonitor/
 ├─ App.xaml / App.xaml.cs        # 应用入口（XamlControlsResources）
 ├─ MainWindow.xaml(.cs)          # 主窗口：菜单栏/工具栏/列表/详情/状态栏 + 交互与定时器
 ├─ Models/
-│  ├─ ReleaseModels.cs           # ReleaseAsset、ReleaseSnapshot（含展示格式化属性）
-│  ├─ ProjectConfig.cs           # 监控项目配置（仓库、当前版本、ETag、缓存 Release）
+│  ├─ ReleaseModels.cs           # ReleaseAsset（含下载状态）、ReleaseSnapshot、Pre-release 标记
+│  ├─ ProjectConfig.cs           # 监控项目配置（仓库、当前版本、IncludePrerelease、ETag、缓存 Release）
 │  ├─ ScanModels.cs              # 扫描选项、扫描结果与候选项目（ScanCandidate）
 │  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查
 ├─ Services/
 │  ├─ GitHubService.cs           # GitHub Releases API + 仓库搜索 API、错误映射、owner/repo 解析
 │  ├─ LocalSoftwareScanner.cs    # 本地软件扫描：注册表/目录/Git/Electron/包信息/README + GitHub 搜索匹配
+│  ├─ AssetDownloader.cs         # Release 附件下载：进度、取消、.part 临时文件原子替换、重定向/错误映射
 │  ├─ VersionComparer.cs         # SemVer 解析与比较
 │  ├─ Stores.cs                  # ProjectStore / SettingsStore（JSON 读写、临时文件原子替换）
 │  └─ AppPaths.cs                # LocalAppData 路径
@@ -134,8 +137,16 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - 三个来源：注册表 Uninstall 列表（HKLM/HKCU × 64/32 位视图，过滤系统组件、补丁、运行库、Microsoft 等发布者）；常见程序目录（`Program Files`、`Program Files (x86)`、`LocalAppData\Programs` 一级子目录）；用户自定义目录（按设置深度递归，跳过 `node_modules/.git/bin/obj/dist/build` 等噪声目录）。
 - 直接证据（置信度高）：Git 仓库 `.git/config` 的 `origin` 远程地址（版本取 `git describe --tags --abbrev=0`）；Electron `resources/app-update.yml`（`provider: github` + `owner/repo`，版本取 `package.json` 或 exe 版本信息）；`package.json` 的 `repository/homepage`；注册表 `URLInfoAbout/URLUpdateInfo`；README 中的 GitHub 链接（名称不匹配时降为中置信度且默认不勾选）。
 - 无法直连的软件进入待匹配列表（最多 80 个，按名称+版本去重），按名称调用 GitHub 仓库搜索（`/search/repositories?q=<名称> in:name&sort=stars`，最多 15 次；连续 2 次失败停止）：归一化名称（小写、去版本号/portable/setup/x64 等停用词）完全相同 → 中置信度并默认勾选；包含关系 → 低置信度不勾选。
-- 扫描结果以 `ScanCandidate` 展示（名称、`owner/repo`、本地版本、置信度、识别依据与路径），已在监控列表的项目标记「已在监控列表」且不可勾选；导入时用本地版本作为 `CurrentVersion`，批量落盘后调用 `CheckItemsAsync` 立即检查更新。
+- 扫描结果以 `ScanCandidate` 展示（名称、`owner/repo`、本地版本、置信度、识别依据与路径），已在监控列表的项目标记「已在监控列表」且不可勾选；导入时用本地版本作为 `CurrentVersion`、`IncludePrerelease` 取扫描选项（默认 `false`），批量落盘后调用 `CheckItemsAsync` 立即检查更新。
 - 扫描在后台线程执行（`Task.Run` + `IProgress<string>` 回报状态栏），取消令牌已贯通；单个注册表项/目录解析失败会被忽略，不影响整体扫描。
+
+### 11. Pre-release 与附件下载
+
+- **预发布版本**：项目级 `ProjectConfig.IncludePrerelease`（「编辑项目」中的 ToggleSwitch）控制检查范围。关闭时取 `/releases/latest`（GitHub 本身只返回正式版）；开启时取 `/releases?per_page=10` 并选择第一个非 draft 的发布（含预发布）。`ReleaseSnapshot.IsPrerelease` 来自 API 的 `prerelease` 字段，`ProjectItemViewModel.IsPrerelease` 驱动「Pre」徽章与详情页警告提示条，状态文字为「发现预发布版本!」，避免预发布被当成稳定版而误报/误解。
+- **扫描时的开关**：`ScanOptions.IncludePrerelease` 默认为 `false`，在「扫描本地软件」对话框与「扫描结果」对话框中均可勾选；导入项目时写入每个 `ProjectConfig.IncludePrerelease`，随后可在每个项目中单独调整。
+- **附件下载（`AssetDownloader`）**：`MainWindow.OnDownloadAssetClick` 为每个 `ReleaseAsset` 维护 `CancellationTokenSource`（窗口关闭时 `CancelAllDownloads` 统一取消）；`DownloadAsync` 校验 URL、创建目标目录、GET 流式写入 `目标.part`（80KB 缓冲，约每 150ms 通过 `Progress<DownloadProgress>` 回报已下载字节与百分比，未知总大小显示不确定进度条），完成后 `File.Move(overwrite: true)` 原子替换为最终文件；取消/超时/HTTP 错误会清理 `.part` 并返回中文错误文案。目标路径 `%UserProfile%\Downloads\GitHubReleaseMonitor\<owner>_<repo>\<tag>\<文件名>`（路径片段经 `SanitizeSegment` 过滤非法字符，避免路径穿越）。
+- **附件卡片状态**：`ReleaseAsset` 的运行期字段（`IsDownloading`、`DownloadProgress`、`DownloadedPath`、`DownloadButtonText`、`DownloadStateText`）均为 `[JsonIgnore]`，不会写入 `projects.json`；按钮在「下载 / 下载中… / 重新下载」间切换，下载中显示进度条与取消按钮，完成后显示「打开位置」（`explorer /select,<文件>`）。
+- **鉴权与限制**：仅对 `github.com` / `api.github.com` 的请求附带 `Authorization: Bearer <Token>`；私有仓库的 `browser_download_url` 可能需要额外鉴权，若下载失败请先确认 Token 与访问权限（或在浏览器中打开 Release 页面手动下载）。
 
 ## 构建与运行
 
@@ -159,8 +170,10 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 1. 启动后点击「添加项目」（Ctrl+N），输入仓库（如 `storytold/filmcraft` 或粘贴 GitHub 地址）和当前版本（如 `v0.21.0`），确定后自动检查一次。
 2. 工具栏「立即检查更新」（F5）检查全部；「检查选中项目」只检查左侧选中项。
 3. 选中项目后右侧显示 Release 标题、发布者/发布时间、当前版本、上次检查、下载文件卡片（逐项「复制」）与更新说明；工具栏「复制全部下载链接」复制选中项目全部附件链接。
-4. 检查到新版本时，右侧状态为红色「发现新版本!」，并出现按钮「更新当前版本为 vX.Y.Z」：点击并确认后，把监控列表中的当前版本提升为该 Release 的 Tag、自动保存，状态变为绿色「已是最新版本」。此操作只更新版本号记录，不会下载或安装文件（等价于确认你已升级到该版本）；也可用「编辑项目」（F2）手动修改当前版本。
-5. 「设置」中可填 Token（可选）、自动检查间隔（分钟，0 关闭）、启动时检查开关。
+4. 检查到新版本时，右侧状态为红色「发现新版本!」（若最新发布为预发布版则显示「发现预发布版本!」并带黄色提示条），并出现按钮「更新当前版本为 vX.Y.Z」：点击并确认后，把监控列表中的当前版本提升为该 Release 的 Tag、自动保存，状态变为绿色「已是最新版本」。此操作只更新版本号记录，不会下载或安装文件（等价于确认你已升级到该版本）；也可用「编辑项目」（F2）手动修改当前版本。
+5. 附件卡片中点击「下载」可一键下载该文件到 `下载\GitHubReleaseMonitor\<owner>_<repo>\<tag>\`，下载中可查看进度或取消，完成后点击「打开位置」在资源管理器中定位；「复制」仍复制附件链接；详情页「打开Release发布页面」在浏览器打开 Release 页面。
+6. 预发布版本：项目默认只监控正式版；在「编辑项目」中打开「包含预发布版本 (Pre-release)」后，检查更新会把预发布版作为最新版提示（列表显示「Pre」徽章）。“扫描本地软件”与“扫描结果”对话框中的同名开关会作为导入项目的默认值。
+7. 「设置」中可填 Token（可选）、自动检查间隔（分钟，0 关闭）、启动时检查开关。
 
 ## 已知限制与可扩展方向
 
@@ -168,10 +181,12 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 - **托盘/通知**：可接 `Microsoft.Windows.AppNotifications` 在发现新版本时弹系统通知；托盘可用 `H.NotifyIcon.WinUI`。
 - **系统代理**：`SocketsHttpHandler` 默认使用系统代理；如需 PAC/自定义代理，可在 `GitHubService.CreateDefaultClient` 配置 `Proxy`。
 - **列表拖拽排序 / 分栏宽度拖拽**：可加 `GridSplitter`（CommunityToolkit Labs）与拖拽排序。
-- **私有仓库**：已支持 Token；如需 GitHub Enterprise，可把 API 基地址做成设置项。
+- **私有仓库**：已支持 Token；如需 GitHub Enterprise，可把 API 基地址做成设置项。私有仓库附件的 `browser_download_url` 下载可能因鉴权失败，此时请使用「打开Release发布页面」在浏览器中下载。
+- **下载续传 / 校验和**：当前下载不支持断点续传，也不校验 SHA256/签名；大文件下载中断后需重新开始。
 
 ## 验证记录
 
 - `dotnet build`：0 错误 0 警告（已通过 `NoWarn` 关闭 MVVMTK0045 的 NativeAOT 提示）。
 - 运行验证：空列表启动、真实拉取 `storytold/filmcraft` 最新 Release（`v0.21.1`，50 个附件，更新说明 1089 字符）并回写 `projects.json`（`ETag`、`CachedRelease`、`LastCheckedAt` 均已持久化）；`PrintWindow` 截图确认菜单栏/工具栏/列表/详情/状态栏布局正常。
+- 本轮新增（Pre-release 开关 + 附件下载）构建通过（0 错误 0 警告），启动后进程响应正常；下载/取消/打开位置与预发布显示需在真机上手动冒烟（下载真实附件、勾选 IncludePrerelease 检查一个含预发布的项目）。
 - 说明：界面随后因宿主桌面锁定未能继续截图验证「发现新版本」详情页；其绑定均已由 XAML 编译器（x:Bind 强类型生成 + 空值保护）与数据落盘验证。

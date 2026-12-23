@@ -18,6 +18,7 @@ public sealed class ScanResultsDialog : ContentDialog
 
     private readonly IReadOnlyList<ScanCandidate> _candidates;
     private readonly List<CheckBox> _checkBoxes = new();
+    private CheckBox _prereleaseBox = null!;
     private readonly TextBlock _errorText = new()
     {
         Foreground = ErrorBrush,
@@ -29,7 +30,10 @@ public sealed class ScanResultsDialog : ContentDialog
     /// <summary>点击“导入选中项”后选中的候选（仅包含未在监控列表中的项目）。</summary>
     public IReadOnlyList<ScanCandidate> SelectedCandidates { get; private set; } = Array.Empty<ScanCandidate>();
 
-    public ScanResultsDialog(IReadOnlyList<ScanCandidate> candidates, IReadOnlyList<string> warnings)
+    /// <summary>导入的项目是否包含预发布版本 (Pre-release)。</summary>
+    public bool IncludePrerelease => _prereleaseBox.IsChecked == true;
+
+    public ScanResultsDialog(IReadOnlyList<ScanCandidate> candidates, IReadOnlyList<string> warnings, bool includePrerelease = false)
     {
         _candidates = candidates;
 
@@ -41,6 +45,12 @@ public sealed class ScanResultsDialog : ContentDialog
 
         var panel = new StackPanel { Spacing = 10, MinWidth = 580 };
 
+        _prereleaseBox = new CheckBox
+        {
+            Content = "导入后监控预发布版本 (Pre-release)",
+            IsChecked = includePrerelease,
+        };
+
         var importable = candidates.Count(c => !c.AlreadyMonitored);
         var summary = new TextBlock
         {
@@ -50,6 +60,7 @@ public sealed class ScanResultsDialog : ContentDialog
             TextWrapping = TextWrapping.Wrap,
         };
         panel.Children.Add(summary);
+        panel.Children.Add(_prereleaseBox);
 
         if (warnings.Count > 0)
         {

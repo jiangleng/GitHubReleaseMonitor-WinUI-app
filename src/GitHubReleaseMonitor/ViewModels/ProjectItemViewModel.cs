@@ -57,6 +57,11 @@ public sealed partial class ProjectItemViewModel : ObservableObject
 
     public bool HasRelease => LatestRelease is not null;
 
+    /// <summary>最新 Release 是否为预发布版本 (Pre-release)。</summary>
+    public bool IsPrerelease => LatestRelease?.IsPrerelease == true;
+
+    public Visibility IsPrereleaseVisibility => IsPrerelease ? Visibility.Visible : Visibility.Collapsed;
+
     public bool HasError => !string.IsNullOrEmpty(ErrorMessage);
 
     // XAML 直接绑定 Visibility，避免 Window 根 x:Bind 使用 Converter 的已知限制
@@ -113,7 +118,7 @@ public sealed partial class ProjectItemViewModel : ObservableObject
 
     public string StatusText => Status switch
     {
-        UpdateStatus.UpdateAvailable => "发现新版本!",
+        UpdateStatus.UpdateAvailable => IsPrerelease ? "发现预发布版本!" : "发现新版本!",
         UpdateStatus.UpToDate => "已是最新版本",
         UpdateStatus.AheadOfLatest => "当前版本高于最新发布",
         UpdateStatus.Error => "检查失败",
@@ -216,6 +221,8 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     private void RaiseStatusProperties()
     {
         OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(IsPrerelease));
+        OnPropertyChanged(nameof(IsPrereleaseVisibility));
         OnPropertyChanged(nameof(StatusGlyph));
         OnPropertyChanged(nameof(StatusBrush));
         OnPropertyChanged(nameof(CanUpdateToLatest));
