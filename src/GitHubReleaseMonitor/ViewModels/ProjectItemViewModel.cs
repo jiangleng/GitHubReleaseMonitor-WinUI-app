@@ -41,6 +41,12 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     [ObservableProperty] private bool _isChecking;
     [ObservableProperty] private UpdateStatus _status = UpdateStatus.Unknown;
 
+    // ── AI 翻译（运行期状态，不持久化） ─────────────────────────
+    [ObservableProperty] private string? _translatedBody;
+    [ObservableProperty] private bool _isTranslating;
+    [ObservableProperty] private string? _translationError;
+    [ObservableProperty] private bool _showTranslation;
+
     public ProjectItemViewModel(ProjectConfig config)
     {
         Config = config;
@@ -112,9 +118,70 @@ public sealed partial class ProjectItemViewModel : ObservableObject
 
     public string HtmlUrl => LatestRelease?.HtmlUrl ?? "";
 
-    public string BodyMarkdown => string.IsNullOrWhiteSpace(LatestRelease?.Body)
-        ? "暂无更新说明"
-        : LatestRelease!.Body;
+    /// <summary>GitHub 上的原始更新说明（Markdown）。</summary>
+    public string OriginalBodyMarkdown => LatestRelease?.Body ?? "";
+
+    public bool HasOriginalBody => !string.IsNullOrWhiteSpace(LatestRelease?.Body);
+
+    /// <summary>当前展示的更新说明：显示译文时取译文，否则取原文。</summary>
+    public string BodyMarkdown
+    {
+        get
+        {
+            if (ShowTranslation && HasTranslation) return TranslatedBody!;
+            return HasOriginalBody ? OriginalBodyMarkdown : "暂无更新说明";
+        }
+    }
+
+    public bool HasTranslation => !string.IsNullOrWhiteSpace(TranslatedBody);
+
+    public Visibility HasTranslationVisibility => HasTranslation && !IsTranslating ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility IsTranslatingVisibility => IsTranslating ? Visibility.Visible : Visibility.Collapsed;
+
+    public bool HasTranslationError => !string.IsNullOrWhiteSpace(TranslationError);
+
+    public Visibility TranslationErrorVisibility => HasTranslationError ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>是否正在展示 AI 译文（用于显示“由 AI 翻译”提示）。</summary>
+    public bool IsShowingTranslation => ShowTranslation && HasTranslation;
+
+    public Visibility AiNoticeVisibility => IsShowingTranslation ? Visibility.Visible : Visibility.Collapsed;
+
+    public bool CanTranslate => HasOriginalBody && !IsTranslating;
+
+    public string TranslateButtonText => IsTranslating ? "翻译中..." : HasTranslation ? "重新翻译" : "AI 翻译";
+
+    public string TranslationToggleText => ShowTranslation ? "查看原文" : "查看译文";
+
+    /// <summary>写入译文并切换到译文显示。</summary>
+    public void ApplyTranslation(string translated)
+    {
+        TranslatedBody = translated;
+        TranslationError = null;
+        ShowTranslation = true;
+    }
+
+    /// <summary>记录翻译失败；已有译文时保留旧译文。</summary>
+    public void FailTranslation(string error)
+    {
+        TranslationError = error;
+    }
+
+    private void RaiseTranslationProperties()
+    {
+        OnPropertyChanged(nameof(HasTranslation));
+        OnPropertyChanged(nameof(HasTranslationVisibility));
+        OnPropertyChanged(nameof(IsTranslatingVisibility));
+        OnPropertyChanged(nameof(HasTranslationError));
+        OnPropertyChanged(nameof(TranslationErrorVisibility));
+        OnPropertyChanged(nameof(IsShowingTranslation));
+        OnPropertyChanged(nameof(AiNoticeVisibility));
+        OnPropertyChanged(nameof(CanTranslate));
+        OnPropertyChanged(nameof(TranslateButtonText));
+        OnPropertyChanged(nameof(TranslationToggleText));
+        OnPropertyChanged(nameof(BodyMarkdown));
+    }
 
     public string StatusText => Status switch
     {
@@ -214,7 +281,10 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         OnPropertyChanged(nameof(PublishedAtDisplay));
         OnPropertyChanged(nameof(MetaLine));
         OnPropertyChanged(nameof(HtmlUrl));
+        OnPropertyChanged(nameof(OriginalBodyMarkdown));
+        OnPropertyChanged(nameof(HasOriginalBody));
         OnPropertyChanged(nameof(BodyMarkdown));
+        OnPropertyChanged(nameof(CanTranslate));
         RaiseStatusProperties();
     }
 
@@ -262,9 +332,22 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     partial void OnLatestReleaseChanged(ReleaseSnapshot? value)
     {
         Config.CachedRelease = value;
+        // 更新说明随 Release 变化，旧的译文与错误不再适用
+        TranslatedBody = null;
+        TranslationError = null;
+        ShowTranslation = false;
         RecalculateStatus();
         RaiseReleaseDependent();
+        RaiseTranslationProperties();
     }
+
+    partial void OnTranslatedBodyChanged(string? value) => RaiseTranslationProperties();
+
+    partial void OnIsTranslatingChanged(bool value) => RaiseTranslationProperties();
+
+    partial void OnTranslationErrorChanged(string? value) => RaiseTranslationProperties();
+
+    partial void OnShowTranslationChanged(bool value) => RaiseTranslationProperties();
 
     partial void OnLastCheckedAtChanged(DateTimeOffset? value)
     {

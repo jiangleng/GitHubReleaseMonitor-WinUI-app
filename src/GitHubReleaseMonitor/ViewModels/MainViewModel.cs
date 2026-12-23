@@ -17,6 +17,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly GitHubService _github;
     private readonly ProjectStore _projectStore;
     private readonly SettingsStore _settingsStore;
+    private readonly AiTranslationService _translator = new();
     private readonly SemaphoreSlim _saveGate = new(1, 1);
 
     public ObservableCollection<ProjectItemViewModel> Projects { get; } = new();
@@ -86,6 +87,46 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     public void ApplySettings(AppSettings settings) => Settings = settings;
+
+    /// <summary>AI 模型是否已启用且配置完整。</summary>
+    public bool IsAiConfigured =>
+        Settings.AiEnabled &&
+        AiTranslationService.IsValidEndpoint(Settings.AiBaseUrl) &&
+        !string.IsNullOrWhiteSpace(Settings.AiModel);
+
+    /// <summary>使用已配置的 AI 模型翻译指定项目的更新说明（运行时缓存，结果写回 item）。</summary>
+    public async Task TranslateAsync(ProjectItemViewModel item)
+    {
+        if (item.IsTranslating) return;
+        if (!item.HasOriginalBody)
+        {
+            SetStatus($"{item.Name} 暂无可翻译的更新说明");
+            return;
+        }
+
+        item.TranslationError = null;
+        item.IsTranslating = true;
+        var model = Settings.AiModel.Trim();
+        SetStatus($"正在使用 {model} 翻译「{item.Name}」的更新说明...");
+
+        try
+        {
+            var progress = new Progress<string>(message => SetStatus(message));
+            var translated = await _translator.TranslateAsync(
+                item.OriginalBodyMarkdown, Settings.Clone(), progress, CancellationToken.None);
+            item.ApplyTranslation(translated);
+            SetStatus($"AI 翻译完成: {item.Name}（模型 {model}）");
+        }
+        catch (Exception ex)
+        {
+            item.FailTranslation(ex.Message);
+            SetStatus($"AI 翻译失败: {ex.Message}");
+        }
+        finally
+        {
+            item.IsTranslating = false;
+        }
+    }
 
     public void SetStatus(string text) => StatusText = text;
 

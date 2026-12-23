@@ -14,11 +14,13 @@ public sealed class SettingsDialog : ContentDialog
     private readonly TextBox _tokenBox;
     private readonly NumberBox _intervalBox;
     private readonly ToggleSwitch _startupSwitch;
+    private readonly AppSettings _source;
 
     public AppSettings? Result { get; private set; }
 
     public SettingsDialog(AppSettings current)
     {
+        _source = current;
         Title = "设置";
         PrimaryButtonText = "保存";
         CloseButtonText = "取消";
@@ -64,6 +66,14 @@ public sealed class SettingsDialog : ContentDialog
         panel.Children.Add(Labeled(label: "自动检查间隔（分钟，0 = 关闭自动检查）", child: _intervalBox));
         panel.Children.Add(_startupSwitch);
 
+        panel.Children.Add(new TextBlock
+        {
+            Text = "AI 模型（用于翻译更新说明）请在主窗口工具栏「AI 模型」或菜单「AI → AI 模型配置...」中设置。",
+            FontSize = 11,
+            Foreground = HintBrush,
+            TextWrapping = TextWrapping.Wrap,
+        });
+
         Content = panel;
 
         PrimaryButtonClick += OnPrimaryButtonClick;
@@ -74,12 +84,12 @@ public sealed class SettingsDialog : ContentDialog
         var interval = double.IsNaN(_intervalBox.Value) ? 30 : (int)Math.Round(_intervalBox.Value);
         interval = Math.Clamp(interval, 0, 1440);
 
-        Result = new AppSettings
-        {
-            GitHubToken = _tokenBox.Text.Trim(),
-            AutoCheckIntervalMinutes = interval,
-            CheckOnStartup = _startupSwitch.IsOn,
-        };
+        // 基于原设置克隆，保留 AI 模型配置等本对话框不展示的字段
+        var result = _source.Clone();
+        result.GitHubToken = _tokenBox.Text.Trim();
+        result.AutoCheckIntervalMinutes = interval;
+        result.CheckOnStartup = _startupSwitch.IsOn;
+        Result = result;
 
         // 不取消，让对话框正常关闭
     }

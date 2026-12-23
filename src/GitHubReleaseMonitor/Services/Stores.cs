@@ -91,6 +91,12 @@ public sealed class SettingsStore
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
             settings.AutoCheckIntervalMinutes = Math.Clamp(settings.AutoCheckIntervalMinutes, 0, 1440);
             settings.GitHubToken ??= "";
+            settings.AiBaseUrl ??= "https://api.openai.com/v1";
+            settings.AiApiKey ??= "";
+            settings.AiModel ??= "";
+            settings.AiTargetLanguage = string.IsNullOrWhiteSpace(settings.AiTargetLanguage)
+                ? "简体中文"
+                : settings.AiTargetLanguage.Trim();
             return settings;
         }
         catch (Exception)

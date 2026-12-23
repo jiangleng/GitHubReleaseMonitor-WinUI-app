@@ -128,6 +128,17 @@ public sealed partial class MainWindow : Window
 
     private async void OnSettingsClick(object sender, RoutedEventArgs e) => await OpenSettingsAsync();
 
+    private async void OnAiSettingsClick(object sender, RoutedEventArgs e) => await OpenAiSettingsAsync();
+
+    private async void OnTranslateClick(object sender, RoutedEventArgs e) => await TranslateSelectedAsync();
+
+    private void OnToggleTranslationClick(object sender, RoutedEventArgs e)
+    {
+        var item = ViewModel.SelectedProject;
+        if (item is { HasTranslation: true })
+            item.ShowTranslation = !item.ShowTranslation;
+    }
+
     private void OnCopyAllLinksClick(object sender, RoutedEventArgs e) => CopyAllLinks();
 
     /// <summary>
@@ -290,6 +301,42 @@ public sealed partial class MainWindow : Window
         ViewModel.SetStatus(interval > 0
             ? $"设置已保存，每 {interval} 分钟自动检查一次"
             : "设置已保存，已关闭自动检查");
+    }
+
+    // ── AI 模型配置与更新说明翻译 ────────────────────────────────
+
+    private async Task OpenAiSettingsAsync()
+    {
+        var dialog = new AiSettingsDialog(ViewModel.Settings);
+        var result = await ShowDialogAsync(dialog);
+        if (result != ContentDialogResult.Primary || dialog.Result is null) return;
+
+        ViewModel.ApplySettings(dialog.Result);
+        await ViewModel.SaveSettingsAsync();
+
+        ViewModel.SetStatus(dialog.Result.AiEnabled
+            ? $"AI 模型配置已保存：{dialog.Result.AiModel} @ {dialog.Result.AiBaseUrl}"
+            : "AI 模型配置已保存（未启用 AI 翻译）");
+    }
+
+    private async Task TranslateSelectedAsync()
+    {
+        var item = ViewModel.SelectedProject;
+        if (item is null || item.IsTranslating) return;
+        if (!item.HasOriginalBody)
+        {
+            ViewModel.SetStatus($"{item.Name} 暂无可翻译的更新说明");
+            return;
+        }
+
+        if (!ViewModel.IsAiConfigured)
+        {
+            ViewModel.SetStatus("尚未配置 AI 模型，请先完成 AI 模型配置");
+            await OpenAiSettingsAsync();
+            if (!ViewModel.IsAiConfigured) return;
+        }
+
+        await ViewModel.TranslateAsync(item);
     }
 
     // ── 扫描本地软件并导入 ────────────────────────────────────────

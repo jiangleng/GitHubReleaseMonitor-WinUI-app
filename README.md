@@ -23,6 +23,7 @@
 | 版本比较判断是否有新版本 | `VersionComparer`：SemVer（v 前缀、预发布标识 `-beta.1`、构建元数据 `+build`、缺省段补齐） |
 | 检查结果本地缓存 | `projects.json`：配置 + ETag + 最近一次 Release 快照（离线也能看上次详情） |
 | 扫描本地软件并导入监控（新增） | 工具栏「扫描本地软件」/ 文件菜单：扫描已安装程序、常见程序目录与自定义目录，识别 GitHub 仓库与本地版本，核对后批量导入并立即检查更新 |
+| AI 翻译更新说明（新增） | 工具栏「AI 模型」/ 菜单「AI」配置任意 OpenAI 兼容 Chat Completions 接口的 Base URL、API Key、模型与目标语言（含预设与连接测试）；模型名称旁「获取模型列表」调用 `GET {Base URL}/models` 检测可用模型并下拉选择；详情页更新说明区域可一键「AI 翻译」，支持原文/译文切换、长文分段翻译与错误提示，译文按项目缓存在内存中（不写盘） |
 
 ## 技术栈
 
@@ -44,9 +45,10 @@ src/GitHubReleaseMonitor/
 │  ├─ ReleaseModels.cs           # ReleaseAsset（含下载状态）、ReleaseSnapshot、Pre-release 标记
 │  ├─ ProjectConfig.cs           # 监控项目配置（仓库、当前版本、IncludePrerelease、ETag、缓存 Release）
 │  ├─ ScanModels.cs              # 扫描选项、扫描结果与候选项目（ScanCandidate）
-│  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查
+│  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查 / AI 翻译配置
 ├─ Services/
 │  ├─ GitHubService.cs           # GitHub Releases API + 仓库搜索 API、错误映射、owner/repo 解析
+│  ├─ AiTranslationService.cs    # OpenAI 兼容 Chat Completions 翻译、长文分段、连接测试、错误映射
 │  ├─ LocalSoftwareScanner.cs    # 本地软件扫描：注册表/目录/Git/Electron/包信息/README + GitHub 搜索匹配
 │  ├─ AssetDownloader.cs         # Release 附件下载：进度、取消、.part 临时文件原子替换、重定向/错误映射
 │  ├─ VersionComparer.cs         # SemVer 解析与比较
@@ -59,6 +61,7 @@ src/GitHubReleaseMonitor/
 └─ Dialogs/
    ├─ ProjectEditDialog.cs       # 添加/编辑项目（仓库格式解析、重复校验、版本校验）
    ├─ SettingsDialog.cs          # 设置
+   ├─ AiSettingsDialog.cs        # AI 模型配置（预设/BaseUrl/Key/模型/语言/连接测试）
    ├─ ScanOptionsDialog.cs       # 扫描来源/自定义目录/递归深度/GitHub 搜索选项
    └─ ScanResultsDialog.cs       # 扫描候选列表（名称对应仓库可编辑、置信度、本地版本），勾选导入
 ```
@@ -148,6 +151,15 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - **附件卡片状态**：`ReleaseAsset` 的运行期字段（`IsDownloading`、`DownloadProgress`、`DownloadedPath`、`DownloadButtonText`、`DownloadStateText`）均为 `[JsonIgnore]`，不会写入 `projects.json`；按钮在「下载 / 下载中… / 重新下载」间切换，下载中显示进度条与取消按钮，完成后显示「打开位置」（`explorer /select,<文件>`）。
 - **鉴权与限制**：仅对 `github.com` / `api.github.com` 的请求附带 `Authorization: Bearer <Token>`；私有仓库的 `browser_download_url` 可能需要额外鉴权，若下载失败请先确认 Token 与访问权限（或在浏览器中打开 Release 页面手动下载）。
 
+### 12. AI 翻译更新说明
+
+- **配置入口**：工具栏「AI 模型」或菜单「AI → AI 模型配置...」。`AppSettings` 新增 `AiEnabled`、`AiBaseUrl`、`AiApiKey`、`AiModel`、`AiTargetLanguage`（默认 `https://api.openai.com/v1`、空 Key、简体中文）。`AiSettingsDialog` 提供预设（OpenAI / DeepSeek / 通义千问 / 智谱 GLM / Moonshot Kimi / 硅基流动 / Ollama / 自定义）自动填充 Base URL 与示例模型，支持「测试连接」（发送一条极短请求验证地址/Key/模型）。「设置」对话框保存时会克隆最新 `AppSettings`，不会覆盖 AI 配置。
+- **接口**：`AiTranslationService` 直接 POST `{BaseUrl}/chat/completions`（Base URL 已以 `/chat/completions` 结尾则不重复拼接），请求体 `{model, messages, temperature: 0.2, stream: false}`，可带 `Authorization: Bearer <Key>`（Ollama 等本地服务可留空）；解析 `choices[0].message.content` 并去掉外层代码围栏。
+- **检测可用模型**：`AiSettingsDialog` 中模型名称旁「获取模型列表」调用 `AiTranslationService.FetchModelsAsync` → `GET {BaseUrl}/models`（支持 `data[].id`、`models[].id` 与纯字符串数组），去重后以下拉列表展示，选中即填入模型名称；接口未实现 `/models`、返回空列表或鉴权失败时给出中文错误；选择预设后清空旧列表，模型名称仍可手动输入。
+- **翻译流程**：`ProjectItemViewModel` 缓存 `TranslatedBody` / `ShowTranslation`（运行期状态，不落盘、不写配置）；详情页「AI 翻译」按钮调用 `MainViewModel.TranslateAsync`：未配置时先弹出配置对话框；`BodyMarkdown` 按显示开关返回原文或译文；重新检查到新的 Release 时自动清空旧译文。翻译期间按钮禁用并显示进度圈，失败时保留旧译文并在更新说明上方显示错误 `InfoBar`。
+- **长文与限额**：更新说明超过 7000 字符按行切分逐段翻译并回报进度，总长度超过 42000 字符直接拒绝并提示；HTTP 错误、超时（120 秒）、非 JSON 响应与空结果均转成中文错误信息。
+- **安全提示**：API Key 以明文保存在 `%LocalAppData%\GitHubReleaseMonitor\settings.json`，请勿在共享机器上保存高权限密钥；请求通过系统代理发出，翻译内容会发送给所配置的 AI 服务商。
+
 ## 构建与运行
 
 要求：Windows 10 1809+ / Windows 11，.NET SDK 8.0+（含 Windows Desktop 运行时），首次还原需访问 NuGet。
@@ -174,6 +186,7 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 5. 附件卡片中点击「下载」可一键下载该文件到 `下载\GitHubReleaseMonitor\<owner>_<repo>\<tag>\`，下载中可查看进度或取消，完成后点击「打开位置」在资源管理器中定位；「复制」仍复制附件链接；详情页「打开Release发布页面」在浏览器打开 Release 页面。
 6. 预发布版本：项目默认只监控正式版；在「编辑项目」中打开「包含预发布版本 (Pre-release)」后，检查更新会把预发布版作为最新版提示（列表显示「Pre」徽章）。“扫描本地软件”与“扫描结果”对话框中的同名开关会作为导入项目的默认值。
 7. 「设置」中可填 Token（可选）、自动检查间隔（分钟，0 关闭）、启动时检查开关。
+8. AI 翻译：点击工具栏「AI 模型」（或菜单「AI → AI 模型配置...」），选择服务预设或自定义 Base URL，填入 API Key，点击模型名称旁「获取模型列表」检测接口支持的模型并选择（也可手动填写），再点「测试连接」确认可用后保存。在详情页更新说明标题右侧点击「AI 翻译」，翻译完成后可点「查看原文 / 查看译文」切换；配置未完成时点击翻译会先引导打开配置对话框。
 
 ## 已知限制与可扩展方向
 
@@ -183,10 +196,12 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 - **列表拖拽排序 / 分栏宽度拖拽**：可加 `GridSplitter`（CommunityToolkit Labs）与拖拽排序。
 - **私有仓库**：已支持 Token；如需 GitHub Enterprise，可把 API 基地址做成设置项。私有仓库附件的 `browser_download_url` 下载可能因鉴权失败，此时请使用「打开Release发布页面」在浏览器中下载。
 - **下载续传 / 校验和**：当前下载不支持断点续传，也不校验 SHA256/签名；大文件下载中断后需重新开始。
+- **AI 配置存储**：API Key 为明文保存在本机 `settings.json`；译文只保存在内存中，切换项目或重启后需重新翻译。
 
 ## 验证记录
 
 - `dotnet build`：0 错误 0 警告（已通过 `NoWarn` 关闭 MVVMTK0045 的 NativeAOT 提示）。
 - 运行验证：空列表启动、真实拉取 `storytold/filmcraft` 最新 Release（`v0.21.1`，50 个附件，更新说明 1089 字符）并回写 `projects.json`（`ETag`、`CachedRelease`、`LastCheckedAt` 均已持久化）；`PrintWindow` 截图确认菜单栏/工具栏/列表/详情/状态栏布局正常。
 - 本轮新增（Pre-release 开关 + 附件下载）构建通过（0 错误 0 警告），启动后进程响应正常；下载/取消/打开位置与预发布显示需在真机上手动冒烟（下载真实附件、勾选 IncludePrerelease 检查一个含预发布的项目）。
+- 本轮新增（AI 模型配置与更新说明翻译）：构建通过（0 错误 0 警告）；使用本地 mock 的 OpenAI 兼容端点对 `AiTranslationService` 做了成功翻译、HTTP 错误、连接失败与长文分段验证；对 `FetchModelsAsync` 验证了 `GET /v1/models` 解析（`data[].id` 去重、纯数组 + `id/name`、已带 `/chat/completions` 的 Base URL 归并、401、空列表、连接失败）；启动应用确认进程存活。真实服务商（OpenAI / DeepSeek 等）的翻译效果与「AI 模型」对话框交互需填入实际 Key 后手动冒烟。
 - 说明：界面随后因宿主桌面锁定未能继续截图验证「发现新版本」详情页；其绑定均已由 XAML 编译器（x:Bind 强类型生成 + 空值保护）与数据落盘验证。
