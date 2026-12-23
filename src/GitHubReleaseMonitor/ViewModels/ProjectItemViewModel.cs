@@ -1,0 +1,277 @@
+using CommunityToolkit.Mvvm.ComponentModel;
+using GitHubReleaseMonitor.Models;
+using GitHubReleaseMonitor.Services;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
+using Windows.UI;
+
+namespace GitHubReleaseMonitor.ViewModels;
+
+public enum UpdateStatus
+{
+    Unknown,
+    UpToDate,
+    UpdateAvailable,
+    AheadOfLatest,
+    Error,
+}
+
+/// <summary>
+/// 左侧列表中的一个项目，同时是右侧详情面板的数据源。
+/// 所有派生属性（标题、徽章文字/颜色、资源列表等）都在此计算，XAML 只做绑定。
+/// </summary>
+public sealed partial class ProjectItemViewModel : ObservableObject
+{
+    private static readonly List<ReleaseAsset> EmptyAssets = new();
+
+    private static readonly SolidColorBrush RedBrush = new(Color.FromArgb(255, 0xD1, 0x34, 0x38));
+    private static readonly SolidColorBrush GreenBrush = new(Color.FromArgb(255, 0x10, 0x7C, 0x10));
+    private static readonly SolidColorBrush BlueBrush = new(Color.FromArgb(255, 0x00, 0x78, 0xD4));
+    private static readonly SolidColorBrush GrayBrush = new(Color.FromArgb(255, 0x8A, 0x88, 0x86));
+
+    public ProjectConfig Config { get; private set; }
+
+    [ObservableProperty] private string _name = "";
+    [ObservableProperty] private string _repoFullName = "";
+    [ObservableProperty] private string _currentVersion = "";
+    [ObservableProperty] private bool _includePrerelease;
+    [ObservableProperty] private ReleaseSnapshot? _latestRelease;
+    [ObservableProperty] private DateTimeOffset? _lastCheckedAt;
+    [ObservableProperty] private string? _errorMessage;
+    [ObservableProperty] private bool _isChecking;
+    [ObservableProperty] private UpdateStatus _status = UpdateStatus.Unknown;
+
+    public ProjectItemViewModel(ProjectConfig config)
+    {
+        Config = config;
+        _name = config.Name;
+        _repoFullName = config.RepoFullName;
+        _currentVersion = config.CurrentVersion;
+        _includePrerelease = config.IncludePrerelease;
+        _latestRelease = config.CachedRelease;
+        _lastCheckedAt = config.LastCheckedAt;
+        RecalculateStatus();
+    }
+
+    // ── 供 XAML 绑定的派生属性 ───────────────────────────────────────
+
+    public bool HasRelease => LatestRelease is not null;
+
+    public bool HasError => !string.IsNullOrEmpty(ErrorMessage);
+
+    // XAML 直接绑定 Visibility，避免 Window 根 x:Bind 使用 Converter 的已知限制
+    public Visibility IsCheckingVisibility => IsChecking ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility HasErrorVisibility => HasError ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility HasNoAssetsVisibility => HasNoAssets ? Visibility.Visible : Visibility.Collapsed;
+
+    public bool HasAssets => LatestRelease is { Assets.Count: > 0 };
+
+    /// <summary>没有可展示的附件（尚未获取 Release，或该 Release 没有任何附件）。</summary>
+    public bool HasNoAssets => !HasAssets;
+
+    /// <summary>当前有可用更新时，才显示「更新当前版本到最新」按钮。</summary>
+    public bool CanUpdateToLatest =>
+        Status == UpdateStatus.UpdateAvailable && !string.IsNullOrWhiteSpace(LatestRelease?.TagName);
+
+    public Visibility CanUpdateToLatestVisibility => CanUpdateToLatest ? Visibility.Visible : Visibility.Collapsed;
+
+    public string UpdateToLatestButtonText => LatestRelease is { } r && !string.IsNullOrWhiteSpace(r.TagName)
+        ? $"更新当前版本为 {r.TagName}"
+        : "更新当前版本";
+
+    public List<ReleaseAsset> Assets => LatestRelease?.Assets ?? EmptyAssets;
+
+    public string AssetsCountDisplay => LatestRelease is null ? "" : $"共 {LatestRelease.Assets.Count} 个";
+
+    public string CurrentVersionDisplay => string.IsNullOrWhiteSpace(CurrentVersion) ? "—" : CurrentVersion;
+
+    /// <summary>详情区展示的“当前版本”行。</summary>
+    public string CurrentVersionLine => $"当前版本: {CurrentVersionDisplay}";
+
+    public string HeaderTitle => LatestRelease is { } r
+        ? $"{Name} - {(string.IsNullOrWhiteSpace(r.TagName) ? r.Name : r.TagName)}"
+        : Name;
+
+    public string AuthorDisplay => LatestRelease is null
+        ? ""
+        : $"发布者: {(string.IsNullOrWhiteSpace(LatestRelease.AuthorLogin) ? "未知" : LatestRelease.AuthorLogin)}";
+
+    public string PublishedAtDisplay => LatestRelease is { PublishedAt: var t } && t != default
+        ? $"发布时间: {t.ToLocalTime():yyyy-MM-dd HH:mm}"
+        : "";
+
+    /// <summary>“发布者 / 发布时间”合并行。</summary>
+    public string MetaLine => string.Join("    ", new[] { AuthorDisplay, PublishedAtDisplay }.Where(s => s.Length > 0));
+
+    public string HtmlUrl => LatestRelease?.HtmlUrl ?? "";
+
+    public string BodyMarkdown => string.IsNullOrWhiteSpace(LatestRelease?.Body)
+        ? "暂无更新说明"
+        : LatestRelease!.Body;
+
+    public string StatusText => Status switch
+    {
+        UpdateStatus.UpdateAvailable => "发现新版本!",
+        UpdateStatus.UpToDate => "已是最新版本",
+        UpdateStatus.AheadOfLatest => "当前版本高于最新发布",
+        UpdateStatus.Error => "检查失败",
+        _ => LatestRelease is null ? "尚未检查" : "未设置当前版本",
+    };
+
+    public string StatusGlyph => Status switch
+    {
+        UpdateStatus.UpdateAvailable => "\uE7BA", // Warning
+        UpdateStatus.UpToDate => "\uE73E",        // CheckMark
+        UpdateStatus.AheadOfLatest => "\uE946",   // Info
+        UpdateStatus.Error => "\uE783",           // Error
+        _ => "\uE946",
+    };
+
+    public Brush StatusBrush => Status switch
+    {
+        UpdateStatus.UpdateAvailable => RedBrush,
+        UpdateStatus.UpToDate => GreenBrush,
+        UpdateStatus.AheadOfLatest => BlueBrush,
+        UpdateStatus.Error => RedBrush,
+        _ => GrayBrush,
+    };
+
+    public string LastCheckedDisplay => LastCheckedAt is { } t
+        ? $"上次检查: {t.ToLocalTime():yyyy-MM-dd HH:mm}"
+        : "尚未检查";
+
+    // ── 状态重算 ───────────────────────────────────────────────────
+
+    /// <summary>根据最新 Release 的 Tag 与用户当前版本比较，得出更新状态。</summary>
+    public void RecalculateStatus()
+    {
+        if (LatestRelease is null || string.IsNullOrWhiteSpace(CurrentVersion))
+        {
+            Status = UpdateStatus.Unknown;
+            return;
+        }
+
+        var cmp = VersionComparer.Compare(LatestRelease.TagName, CurrentVersion);
+        Status = cmp > 0 ? UpdateStatus.UpdateAvailable
+               : cmp == 0 ? UpdateStatus.UpToDate
+               : UpdateStatus.AheadOfLatest;
+    }
+
+    /// <summary>
+    /// 把当前版本提升到最新 Release 的 Tag（用户确认已升级到该版本后使用）。
+    /// 只修改本地记录的版本号并重算状态，不触发下载/安装。
+    /// </summary>
+    public bool ApplyLatestVersion()
+    {
+        if (LatestRelease is null || string.IsNullOrWhiteSpace(LatestRelease.TagName)) return false;
+
+        var tag = LatestRelease.TagName.Trim();
+        if (string.Equals(CurrentVersion, tag, StringComparison.Ordinal)) return false;
+
+        CurrentVersion = tag;
+        return true;
+    }
+
+    /// <summary>替换配置并重新载入全部显示字段（编辑项目后使用）。</summary>
+    public void ApplyConfig(ProjectConfig config)
+    {
+        Config = config;
+        ReloadFromConfig();
+    }
+
+    /// <summary>编辑仓库/预发布选项后，从 Config 重新载入全部显示字段。</summary>
+    public void ReloadFromConfig()
+    {
+        ErrorMessage = null;
+        Name = Config.Name;
+        RepoFullName = Config.RepoFullName;
+        CurrentVersion = Config.CurrentVersion;
+        IncludePrerelease = Config.IncludePrerelease;
+        LatestRelease = Config.CachedRelease;
+        LastCheckedAt = Config.LastCheckedAt;
+        RecalculateStatus();
+        RaiseReleaseDependent();
+        RaiseStatusProperties();
+    }
+
+    private void RaiseReleaseDependent()
+    {
+        OnPropertyChanged(nameof(HasRelease));
+        OnPropertyChanged(nameof(HasAssets));
+        OnPropertyChanged(nameof(HasNoAssets));
+        OnPropertyChanged(nameof(HasNoAssetsVisibility));
+        OnPropertyChanged(nameof(Assets));
+        OnPropertyChanged(nameof(AssetsCountDisplay));
+        OnPropertyChanged(nameof(HeaderTitle));
+        OnPropertyChanged(nameof(AuthorDisplay));
+        OnPropertyChanged(nameof(PublishedAtDisplay));
+        OnPropertyChanged(nameof(MetaLine));
+        OnPropertyChanged(nameof(HtmlUrl));
+        OnPropertyChanged(nameof(BodyMarkdown));
+        RaiseStatusProperties();
+    }
+
+    private void RaiseStatusProperties()
+    {
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(StatusGlyph));
+        OnPropertyChanged(nameof(StatusBrush));
+        OnPropertyChanged(nameof(CanUpdateToLatest));
+        OnPropertyChanged(nameof(CanUpdateToLatestVisibility));
+        OnPropertyChanged(nameof(UpdateToLatestButtonText));
+    }
+
+    // ── 属性变更同步到 Config 与派生属性 ────────────────────────────
+
+    partial void OnNameChanged(string value)
+    {
+        Config.Name = value;
+        OnPropertyChanged(nameof(HeaderTitle));
+    }
+
+    partial void OnRepoFullNameChanged(string value)
+    {
+        var parts = value.Split('/', 2);
+        if (parts.Length == 2)
+        {
+            Config.Owner = parts[0];
+            Config.Repo = parts[1];
+        }
+    }
+
+    partial void OnCurrentVersionChanged(string value)
+    {
+        Config.CurrentVersion = value;
+        OnPropertyChanged(nameof(CurrentVersionDisplay));
+        OnPropertyChanged(nameof(CurrentVersionLine));
+        RecalculateStatus();
+        RaiseStatusProperties();
+    }
+
+    partial void OnIncludePrereleaseChanged(bool value) => Config.IncludePrerelease = value;
+
+    partial void OnLatestReleaseChanged(ReleaseSnapshot? value)
+    {
+        Config.CachedRelease = value;
+        RecalculateStatus();
+        RaiseReleaseDependent();
+    }
+
+    partial void OnLastCheckedAtChanged(DateTimeOffset? value)
+    {
+        Config.LastCheckedAt = value;
+        OnPropertyChanged(nameof(LastCheckedDisplay));
+    }
+
+    partial void OnErrorMessageChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasError));
+        OnPropertyChanged(nameof(HasErrorVisibility));
+    }
+
+    partial void OnIsCheckingChanged(bool value) => OnPropertyChanged(nameof(IsCheckingVisibility));
+
+    partial void OnStatusChanged(UpdateStatus value) => RaiseStatusProperties();
+}
