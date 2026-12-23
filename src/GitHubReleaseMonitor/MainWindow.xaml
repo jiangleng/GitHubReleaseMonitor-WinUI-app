@@ -401,6 +401,22 @@
                             FontSize="13"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock
+                            Text="{x:Bind ViewModel.SelectedProject.LocalVersionLine, Mode=OneWay}"
+                            FontSize="13"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            TextWrapping="Wrap" />
+                        <TextBlock
+                            Text="{x:Bind ViewModel.SelectedProject.LocalSourcePathLine, Mode=OneWay}"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                            TextWrapping="Wrap" />
+                        <TextBlock
+                            Text="{x:Bind ViewModel.SelectedProject.LocalEvidenceLine, Mode=OneWay}"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                            Visibility="{x:Bind ViewModel.SelectedProject.LocalEvidenceVisibility, Mode=OneWay}"
+                            TextWrapping="Wrap" />
+                        <TextBlock
                             Text="{x:Bind ViewModel.SelectedProject.MetaLine, Mode=OneWay}"
                             FontSize="13"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -420,7 +436,16 @@
                         Message="最新发布为预发布版本，可能不稳定或包含未完成的功能。可在“编辑项目”中关闭“包含预发布版本 (Pre-release)”。"
                         Visibility="{x:Bind ViewModel.SelectedProject.IsPrereleaseVisibility, Mode=OneWay}" />
 
-                    <!-- 打开 Release 页面 + 已升级到最新版本 -->
+                    <!-- 本地版本同步提示 -->
+                    <InfoBar
+                        IsOpen="True"
+                        IsClosable="False"
+                        Severity="Success"
+                        Title="本地版本同步"
+                        Message="{x:Bind ViewModel.SelectedProject.LocalVersionNotice, Mode=OneWay}"
+                        Visibility="{x:Bind ViewModel.SelectedProject.LocalVersionNoticeVisibility, Mode=OneWay}" />
+
+                    <!-- 打开 Release 页面 + 本地重新扫描 + 已升级到最新版本 -->
                     <StackPanel Orientation="Horizontal" Spacing="20">
                         <HyperlinkButton
                             Click="OnOpenReleasePageClick"
@@ -431,6 +456,16 @@
                                 <TextBlock Text="打开Release发布页面" />
                             </StackPanel>
                         </HyperlinkButton>
+
+                        <Button
+                            Click="OnRescanLocalVersionClick"
+                            IsEnabled="{x:Bind ViewModel.CanCheckSelected, Mode=OneWay}"
+                            ToolTipService.ToolTip="忽略本地扫描缓存，重新识别本机安装版本和位置并同步当前版本">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE72C;" FontSize="13" />
+                                <TextBlock Text="重新扫描本地版本" />
+                            </StackPanel>
+                        </Button>
 
                         <Button
                             Style="{StaticResource AccentButtonStyle}"

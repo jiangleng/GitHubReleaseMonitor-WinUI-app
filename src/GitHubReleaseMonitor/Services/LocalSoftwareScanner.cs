@@ -211,13 +211,72 @@ public sealed class LocalSoftwareScanner
     /// <summary>检测一个已添加项目在本机已安装软件中的当前版本。</summary>
     public sealed record LocalVersionInfo(string RepoFullName, string Version, string SourcePath, string Evidence);
 
+    private const int LocalScanCacheMinutes = 10;
+
+    private sealed class LocalScanCacheEntry
+    {
+        public string Version { get; set; } = "";
+        public string SourcePath { get; set; } = "";
+        public string Evidence { get; set; } = "";
+        public bool Found { get; set; }
+        public DateTimeOffset ScannedAt { get; set; }
+    }
+
+    private static readonly JsonSerializerOptions CacheJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    private static string CacheKey(string owner, string repo) => $"{owner}/{repo}".Trim().ToLowerInvariant();
+
+    private static Dictionary<string, LocalScanCacheEntry> LoadScanCache()
+    {
+        var map = new Dictionary<string, LocalScanCacheEntry>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!File.Exists(AppPaths.LocalScanCacheFile)) return map;
+            var json = File.ReadAllText(AppPaths.LocalScanCacheFile);
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, LocalScanCacheEntry>>(json, CacheJsonOptions);
+            if (loaded is null) return map;
+            foreach (var (key, entry) in loaded)
+            {
+                if (entry is null || string.IsNullOrWhiteSpace(key)) continue;
+                map[key] = entry;
+            }
+        }
+        catch (Exception)
+        {
+            // 缓存损坏或不可读时忽略，回退到全盘扫描
+        }
+        return map;
+    }
+
+    private static void SaveScanCache(Dictionary<string, LocalScanCacheEntry> cache)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppPaths.DataDirectory);
+            var temp = AppPaths.LocalScanCacheFile + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(cache, CacheJsonOptions));
+            File.Move(temp, AppPaths.LocalScanCacheFile, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"保存本地扫描缓存失败: {ex.Message}");
+        }
+    }
+
     /// <summary>
     /// 为已添加的项目检测本机已安装版本（不调用 GitHub 搜索）。
     /// 优先读取导入时保存的本地路径（快速、可覆盖便携软件），
-    /// 未保存路径或路径失效的项目回退扫描注册表已安装程序与常见程序目录。
+    /// 其次使用 10 分钟内的扫描缓存；缓存未命中或过期时再扫描注册表已安装程序与常见程序目录。
+    /// forceRefresh 为 true 时忽略扫描缓存（仍优先使用已保存的本地路径）。
     /// </summary>
     public async Task<Dictionary<string, LocalVersionInfo>> DetectTrackedVersionsAsync(
         IReadOnlyList<ProjectConfig> projects,
+        bool forceRefresh = false,
         CancellationToken ct = default)
     {
         var result = new Dictionary<string, LocalVersionInfo>(StringComparer.OrdinalIgnoreCase);
@@ -229,15 +288,11 @@ public sealed class LocalSoftwareScanner
         }
         if (byRepo.Count == 0) return result;
 
-        var trackedByName = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase);
-        foreach (var group in projects
-                     .Where(p => p is not null && NormalizeName(p.Name).Length > 0)
-                     .GroupBy(p => NormalizeName(p.Name), StringComparer.OrdinalIgnoreCase))
-        {
-            var list = group.ToList();
-            if (list.Count == 1 && GitHubService.TryParseRepo($"{list[0].Owner}/{list[0].Repo}", out _, out _))
-                trackedByName[group.Key] = list[0];
-        }
+        // 即使强制刷新单个项目，也要保留其他项目的缓存条目，避免手动重扫把整份缓存清空
+        var cache = LoadScanCache();
+        var now = DateTimeOffset.UtcNow;
+        var maxAge = TimeSpan.FromMinutes(LocalScanCacheMinutes);
+        var cachedHits = 0;
 
         void Consider(ProjectConfig project, string? version, string sourcePath, string evidence, bool direct)
         {
@@ -271,15 +326,50 @@ public sealed class LocalSoftwareScanner
         }
         if (remaining.Count == 0) return result;
 
-        // 2) 回退扫描：注册表已安装程序 + 常见程序目录（仅识别，不联网）
+        // 2) 再查 10 分钟内的扫描缓存：命中的项目本次不再全盘扫描
+        var needScan = new List<ProjectConfig>();
+        foreach (var p in remaining)
+        {
+            var key = CacheKey(p.Owner, p.Repo);
+            if (!forceRefresh && cache.TryGetValue(key, out var entry) &&
+                now >= entry.ScannedAt && now - entry.ScannedAt <= maxAge)
+            {
+                if (entry.Found && VersionComparer.IsValid(entry.Version))
+                {
+                    // 缓存里若带安装路径，先快速探测该路径，确保文件已更新时能读到最新版本
+                    var liveVersion = "";
+                    var livePath = NormalizeDirectory(entry.SourcePath);
+                    if (livePath.Length > 0 && Directory.Exists(livePath))
+                        liveVersion = ProbeLocalVersion(livePath, ct);
+                    var version = liveVersion.Length > 0 ? liveVersion : CleanVersion(entry.Version);
+                    var evidence = liveVersion.Length > 0 ? "缓存路径探测" : entry.Evidence;
+                    Consider(p, version, livePath.Length > 0 ? livePath : entry.SourcePath, evidence, direct: true);
+                    cachedHits++;
+                    continue;
+                }
+                if (!entry.Found)
+                {
+                    cachedHits++;
+                    continue;
+                }
+            }
+            needScan.Add(p);
+        }
+        if (needScan.Count == 0)
+        {
+            AppLog.Info($"本地版本检测: 全部来自本地路径或缓存（缓存命中 {cachedHits} 项）");
+            return result;
+        }
+
+        // 3) 回退扫描：注册表已安装程序 + 常见程序目录（仅识别，不联网）
         var remainingByRepo = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase);
         var remainingByName = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in remaining)
+        foreach (var p in needScan)
         {
             if (GitHubService.TryParseRepo($"{p.Owner}/{p.Repo}", out var owner, out var repo))
                 remainingByRepo[$"{owner}/{repo}"] = p;
         }
-        foreach (var group in remaining
+        foreach (var group in needScan
                      .GroupBy(p => NormalizeName(p.Name), StringComparer.OrdinalIgnoreCase))
         {
             var list = group.ToList();
@@ -335,6 +425,30 @@ public sealed class LocalSoftwareScanner
             result[kv.Key] = best;
         }
 
+        // 4) 写回本次扫描项目的缓存（未匹配的写负缓存），其余项目的缓存保持不变
+        var scanTime = DateTimeOffset.UtcNow;
+        foreach (var p in needScan)
+        {
+            var key = CacheKey(p.Owner, p.Repo);
+            var repoKey = $"{p.Owner}/{p.Repo}";
+            if (result.TryGetValue(repoKey, out var hit))
+            {
+                cache[key] = new LocalScanCacheEntry
+                {
+                    Found = true,
+                    Version = hit.Version,
+                    SourcePath = hit.SourcePath,
+                    Evidence = hit.Evidence,
+                    ScannedAt = scanTime,
+                };
+            }
+            else
+            {
+                cache[key] = new LocalScanCacheEntry { Found = false, ScannedAt = scanTime };
+            }
+        }
+        SaveScanCache(cache);
+        AppLog.Info($"本地版本检测: 扫描 {needScan.Count} 个项目，缓存命中 {cachedHits} 项，匹配 {result.Count} 项（缓存 {AppPaths.LocalScanCacheFile}）");
         return result;
     }
 
@@ -355,7 +469,10 @@ public sealed class LocalSoftwareScanner
             foreach (var candidate in candidates)
             {
                 var clean = CleanVersion(candidate);
-                if (clean.Length > 0) return clean;
+                if (clean.Length == 0) continue;
+                // Electron 项目的 package.json 有时写入 0.0.0 占位版本，此时继续回退到 exe 版本
+                if (clean is "0.0.0" or "0.0.0.0") continue;
+                return clean;
             }
         }
         catch (OperationCanceledException)

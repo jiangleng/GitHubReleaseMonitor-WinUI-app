@@ -348,6 +348,9 @@ public sealed partial class MainViewModel : ObservableObject
 
         try
         {
+            foreach (var item in items)
+                item.LocalVersionNotice = null;
+
             // 检查前先同步本机已安装软件的版本：本地软件升级后自动把“当前版本”提升到本机版本
             var synced = await SyncLocalVersionsAsync(items);
             if (synced > 0)
@@ -391,44 +394,117 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task<int> SyncLocalVersionsAsync(IReadOnlyList<ProjectItemViewModel> items)
     {
         if (items.Count == 0) return 0;
+        if (!Settings.SyncLocalVersionsOnCheck)
+        {
+            AppLog.Info("设置已关闭“检查时同步本机已安装版本”，跳过本地版本同步");
+            return 0;
+        }
+
         try
         {
             var matches = await _localScanner.DetectTrackedVersionsAsync(items.Select(i => i.Config).ToList());
-            var synced = 0;
-            foreach (var item in items)
-            {
-                if (!matches.TryGetValue(item.Config.RepoFullName, out var match)) continue;
-                var local = match.Version?.Trim() ?? "";
-                if (!VersionComparer.IsValid(local)) continue;
-
-                if (!string.IsNullOrWhiteSpace(match.SourcePath) &&
-                    !string.Equals(item.Config.LocalSourcePath, match.SourcePath, StringComparison.OrdinalIgnoreCase))
-                {
-                    item.Config.LocalSourcePath = match.SourcePath;
-                }
-
-                var current = item.Config.CurrentVersion?.Trim() ?? "";
-                var currentValid = VersionComparer.IsValid(current);
-                var shouldUpdate = !currentValid || VersionComparer.IsNewer(local, current);
-                if (!shouldUpdate)
-                {
-                    if (currentValid && VersionComparer.Compare(local, current) < 0)
-                        AppLog.Info($"本地版本未同步（本机版本较旧）: {item.Name} ({item.RepoFullName}) 当前记录={current}, 本机={local}, 路径={match.SourcePath}");
-                    continue;
-                }
-
-                var old = item.CurrentVersion;
-                item.CurrentVersion = local;
-                synced++;
-                AppLog.Info($"本地版本同步: {item.Name} ({item.RepoFullName}) {old} -> {local}, 依据={match.Evidence}, 路径={match.SourcePath}");
-            }
-            return synced;
+            return ApplyLocalMatches(items, matches, manualRescan: false);
         }
         catch (Exception ex)
         {
             AppLog.Warn($"同步本地软件版本失败: {ex.Message}");
             return 0;
         }
+    }
+
+    /// <summary>
+    /// 手动重新扫描当前选中项目的本机版本：忽略 10 分钟扫描缓存，强制重新识别，并刷新详情展示与状态栏。
+    /// </summary>
+    public async Task RescanLocalVersionAsync(ProjectItemViewModel item)
+    {
+        if (IsCheckingAll) return;
+        item.LocalVersionNotice = null;
+        StatusText = $"正在重新扫描 {item.Name} 的本机版本...";
+        try
+        {
+            var matches = await _localScanner.DetectTrackedVersionsAsync(new[] { item.Config }, forceRefresh: true);
+            var synced = ApplyLocalMatches(new[] { item }, matches, manualRescan: true);
+            await SaveProjectsAsync();
+
+            if (matches.TryGetValue(item.Config.RepoFullName, out var match) && VersionComparer.IsValid(match.Version))
+            {
+                StatusText = synced > 0
+                    ? $"{item.Name} 已同步本机版本 {item.LocalDetectedVersion}"
+                    : $"{item.Name} 本机版本 {item.LocalDetectedVersion}，当前记录 {item.CurrentVersionDisplay}";
+            }
+            else
+            {
+                StatusText = $"未在本机识别到 {item.Name} 的安装";
+            }
+        }
+        catch (Exception ex)
+        {
+            item.LocalVersionNotice = $"重新扫描失败：{ex.Message}";
+            StatusText = $"{item.Name} 重新扫描本地版本失败：{ex.Message}";
+            AppLog.Error("重新扫描本地版本失败", ex);
+        }
+    }
+
+    /// <summary>把本地检测结果写入项目：更新详情元数据、本地路径，并在本机版本较新时同步当前版本。</summary>
+    private int ApplyLocalMatches(
+        IReadOnlyList<ProjectItemViewModel> items,
+        Dictionary<string, LocalSoftwareScanner.LocalVersionInfo> matches,
+        bool manualRescan)
+    {
+        var now = DateTimeOffset.Now;
+        var synced = 0;
+
+        foreach (var item in items)
+        {
+            if (!matches.TryGetValue(item.Config.RepoFullName, out var match) ||
+                !VersionComparer.IsValid(match.Version))
+            {
+                item.LocalDetectedVersion = "";
+                item.LocalVersionEvidence = "";
+                item.LocalVersionCheckedAt = now;
+                if (manualRescan)
+                    item.LocalVersionNotice = "未在本机识别到该软件的安装位置，请手动确认是否已安装。";
+                AppLog.Info($"本地版本未检测到: {item.Name} ({item.RepoFullName})");
+                continue;
+            }
+
+            var local = match.Version.Trim();
+            if (!string.IsNullOrWhiteSpace(match.SourcePath) &&
+                !string.Equals(item.LocalSourcePath, match.SourcePath, StringComparison.OrdinalIgnoreCase))
+            {
+                item.LocalSourcePath = match.SourcePath;
+            }
+
+            item.LocalDetectedVersion = local;
+            item.LocalVersionEvidence = match.Evidence ?? "";
+            item.LocalVersionCheckedAt = now;
+
+            var current = item.Config.CurrentVersion?.Trim() ?? "";
+            var currentValid = VersionComparer.IsValid(current);
+            var shouldUpdate = !currentValid || VersionComparer.IsNewer(local, current);
+            if (!shouldUpdate)
+            {
+                if (currentValid && VersionComparer.Compare(local, current) < 0)
+                {
+                    AppLog.Info($"本地版本未同步（本机版本较旧）: {item.Name} ({item.RepoFullName}) 当前记录={current}, 本机={local}, 路径={match.SourcePath}");
+                    if (manualRescan)
+                        item.LocalVersionNotice = $"本机版本 {local} 低于当前记录 {current}，未自动降级。";
+                }
+                else if (manualRescan)
+                {
+                    item.LocalVersionNotice = $"本机版本 {local}，当前记录 {item.CurrentVersionDisplay}，无需更新。";
+                }
+                continue;
+            }
+
+            var old = item.CurrentVersion;
+            item.CurrentVersion = local;
+            synced++;
+            item.LocalVersionNotice = $"已根据本地安装更新版本：{(string.IsNullOrWhiteSpace(old) ? "未设置" : old)} → {local}（依据：{match.Evidence}）";
+            AppLog.Info($"本地版本同步: {item.Name} ({item.RepoFullName}) {old} -> {local}, 依据={match.Evidence}, 路径={match.SourcePath}");
+        }
+
+        return synced;
     }
 
     private async Task CheckItemAsync(ProjectItemViewModel item, string? token, CancellationToken ct)

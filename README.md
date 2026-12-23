@@ -18,7 +18,7 @@
 | 复制全部下载链接 | 工具栏按钮，复制所有附件链接（每行一个） |
 | 更新说明（Markdown 渲染） | 自研 `MarkdownTextBlock`（标题/段落/粗斜体/行内代码/链接/代码块/引用/列表/分割线/表格） |
 | 立即检查更新 / 检查选中项目 / 添加 / 编辑 / 删除 / 设置 | 工具栏按钮 + 「文件」菜单 + 快捷键（F5 / Ctrl+N / F2 / Delete） |
-| 设置：GitHub Token、自动检查间隔、启动检查、关闭按钮行为 | `SettingsDialog`（Token、间隔分钟、启动开关、「关闭主窗口（X）时」下拉框：每次询问 / 最小化到系统托盘 / 直接退出程序）；默认间隔 60 分钟（约每小时），旧版默认 30 分钟配置自动迁移为 60 分钟且写入 `SettingsVersion = 2` |
+| 设置：GitHub Token、自动检查间隔、启动检查、本地版本同步、关闭按钮行为 | `SettingsDialog`（Token、间隔分钟、启动开关、「检查时同步本机已安装版本」开关、「关闭主窗口（X）时」下拉框：每次询问 / 最小化到系统托盘 / 直接退出程序）；默认间隔 60 分钟（约每小时），旧版默认 30 分钟配置自动迁移为 60 分钟且写入 `SettingsVersion = 2` |
 | 应用图标、最小化到托盘、更新提醒（新增） | 生成 `Assets/app.ico` 作为窗口/任务栏/可执行文件/托盘图标；最小化按钮隐藏主窗口到右下角托盘（`TrayIconService`，原生 `Shell_NotifyIconW`，无第三方库），托盘左键/双击恢复、右键菜单「显示主窗口 / 立即检查更新 / 退出」；自动检查发现未确认的新版本时弹出托盘气泡提醒，点击气泡打开确认对话框（「确认 / 稍后提醒」），点击「确认」后按「项目 + 版本」记录到 `AcknowledgedUpdates` 不再提示，点「稍后提醒」或未确认则下次自动检查继续提醒 |
 | 状态栏「发现新版本: FilmCraft v0.21.1, 检查时间: 16:29」 | 底部状态栏 `StatusText` + 检查中 `ProgressRing` |
 | 版本比较判断是否有新版本 | `VersionComparer`：SemVer（v 前缀、预发布标识 `-beta.1`、构建元数据 `+build`、缺省段补齐） |
@@ -156,6 +156,9 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 - 扫描结果以 `ScanCandidate` 展示（名称、可编辑的 `owner/repo` 文本框、本地版本、置信度、识别依据与路径），已在监控列表的项目标记「已在监控列表」且不可勾选；确认导入时校验 `owner/repo` 格式与选中项之间的重复，导入时再跳过已存在项目，用本地版本作为 `CurrentVersion`、`IncludePrerelease` 取扫描选项（默认 `false`），批量落盘后调用 `CheckItemsAsync` 立即检查更新。
 - 扫描在后台线程执行（`Task.Run` + `IProgress<string>` 回报状态栏），取消令牌已贯通；单个注册表项/目录解析失败会被忽略，不影响整体扫描。
 - **检查时同步本地已安装版本**：每次检查（手动 / 自动 / 扫描导入后）在请求 GitHub 前调用 `LocalSoftwareScanner.DetectTrackedVersionsAsync`：先快速探测项目保存的 `LocalSourcePath`（`resources/app/package.json`、`package.json`、`app-update.yml`、exe 版本），再对未命中项目回退到已安装程序与常见目录扫描（按仓库全名或归一化名称唯一匹配）；仅当本机版本可解析且比记录版本新（或当前版本为空/非法）时把 `CurrentVersion` 同步为本机版本并写回 `LocalSourcePath`，本机版本较旧则保持记录不变并写日志说明。日志示例：`本地版本同步: DBeaver 21.0.5 (dbeaver/dbeaver) 21.0.5 -> 26.3.1, 依据=README 中的 GitHub 链接, 路径=C:\Program Files\DBeaver`；修改项目仓库或预发布开关时会清空 `LocalSourcePath`，其余编辑保留。
+- **设置与可见性**（本轮完善）：`Settings → 检查时同步本机已安装版本`（`AppSettings.SyncLocalVersionsOnCheck`，默认开启）可关闭自动同步；关闭后检查仍会请求 GitHub，但会跳过本地版本检测并写日志「设置已关闭…」。详情元信息区显示「本机版本 / 本地位置 / 识别依据」；`LocalDetectedVersion`、`LocalVersionEvidence`、`LocalSourcePath`、`LocalVersionCheckedAt` 持久化到 `projects.json`，本地版本较新时详情页显示「本地版本同步」提示条（`LocalVersionNotice`）。详情页支持「重新扫描本地版本」按钮：忽略扫描缓存强制重新识别当前项目并立即刷新提示。
+- **扫描缓存**：`%LocalAppData%\GitHubReleaseMonitor\local-scan-cache.json`（10 分钟 TTL）缓存未保存路径或未找到的项目（含负缓存），第二次检查时缺少 `LocalSourcePath` 的项目直接命中缓存不再全盘扫描；缓存键为小写 `owner/repo`。缓存过期或手动重扫时强制重新扫描。
+- **版本格式兼容**：`VersionComparer` 支持 `Major.Minor.Patch.Revision` 四段版本（如 `1.2.3.0 == 1.2.3`、`1.2.3.4 > 1.2.3`），并继续忽略 `v` 前缀与预发布后缀参与比较。
 
 ### 11. Pre-release 与附件下载
 
@@ -231,3 +234,5 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 - 本轮新增（关闭按钮 X 首次询问 + 设置可改）：构建通过（0 错误 0 警告）。实测：默认 `Ask` 下发送 `WM_CLOSE` 弹出「关闭主窗口」对话框（UI Automation 确认按钮「最小化到系统托盘 / 退出程序 / 取消」），点击「退出程序」后 `settings.json` 写入 `CloseWindowAction=Exit` 且进程退出；以 `Exit` 重启后发送 `WM_CLOSE` 直接退出并记录日志「关闭主窗口: 按设置退出程序」；以 `MinimizeToTray` 重启后发送 `WM_CLOSE` 隐藏窗口到托盘、进程存活并记录日志；通过 UI Automation 打开「设置」确认下拉框当前选中「最小化到系统托盘」，选择「直接退出程序」并保存后 `settings.json` 变为 `Exit`，再次发送 `WM_CLOSE` 直接退出；测试后已将 `CloseWindowAction` 重置为 `Ask`。
 
 - 本轮新增（检查时同步本地软件版本）：构建通过（0 错误 0 警告）。`DetectTrackedVersionsAsync` 实测 9 个监控项目全部命中（约 4 秒）：DBeaver 记录 21.0.5、本机 26.3.1，其余项目版本一致。启动应用自动检查时日志记录 `本地版本同步: DBeaver 21.0.5 (dbeaver/dbeaver) 21.0.5 -> 26.3.1 ...`，`projects.json` 中 DBeaver 的 `CurrentVersion` 已更新为 `26.3.1`、`LocalSourcePath` 为 `C:\Program Files\DBeaver`，并持久化了其他命中项目的本地路径；本机版本等于或低于记录版本时不会降级版本号。
+
+- 本轮新增（本地版本同步完善）：构建通过（0 错误 0 警告）。启动应用后日志显示 `本地版本检测: 扫描 5 个项目，缓存命中 0 项，匹配 9 项` 并生成 `local-scan-cache.json`；`projects.json` 已持久化 `LocalDetectedVersion`、`LocalVersionEvidence`、`LocalVersionCheckedAt` 与 `LocalSourcePath`；UI Automation 读取详情区显示「本机版本: 1.9.12（检测于 …）」「本地位置: 未识别」「识别依据: 注册表 URLInfoAbout 指向 GitHub」。随后触发「立即检查更新」日志显示 `本地版本检测: 全部来自本地路径或缓存（缓存命中 5 项）`，无新增全盘扫描；点击「重新扫描本地版本」日志显示 `本地版本检测: 扫描 1 个项目，缓存命中 0 项，匹配 1 项`，验证手动强制重扫生效。

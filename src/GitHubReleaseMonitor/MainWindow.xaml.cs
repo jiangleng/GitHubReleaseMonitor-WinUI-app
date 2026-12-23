@@ -634,24 +634,37 @@ public sealed partial class MainWindow : Window
 
         var updated = dialog.BuildConfig();
 
-        // 仓库或预发布选项变化时丢弃缓存，强制重新拉取；否则保留 ETag/缓存以走 304 路径
-        var invalidateCache =
-            !string.Equals(updated.RepoFullName, existing.RepoFullName, StringComparison.OrdinalIgnoreCase) ||
-            updated.IncludePrerelease != existing.IncludePrerelease;
+        // 仓库或预发布选项变化时丢弃 Release 缓存，强制重新拉取；否则保留 ETag/缓存以走 304 路径
+        var repoChanged = !string.Equals(updated.RepoFullName, existing.RepoFullName, StringComparison.OrdinalIgnoreCase);
+        var invalidateCache = repoChanged || updated.IncludePrerelease != existing.IncludePrerelease;
 
         if (invalidateCache)
         {
             updated.ETag = null;
             updated.CachedRelease = null;
             updated.LastCheckedAt = null;
-            updated.LocalSourcePath = null;
         }
         else
         {
             updated.ETag = existing.ETag;
             updated.CachedRelease = existing.CachedRelease;
             updated.LastCheckedAt = existing.LastCheckedAt;
+        }
+
+        // 只有仓库变化才丢弃本地安装信息；仅切换“包含预发布”时保留本机版本检测结果
+        if (repoChanged)
+        {
+            updated.LocalSourcePath = null;
+            updated.LocalDetectedVersion = null;
+            updated.LocalVersionEvidence = null;
+            updated.LocalVersionCheckedAt = null;
+        }
+        else
+        {
             updated.LocalSourcePath = existing.LocalSourcePath;
+            updated.LocalDetectedVersion = existing.LocalDetectedVersion;
+            updated.LocalVersionEvidence = existing.LocalVersionEvidence;
+            updated.LocalVersionCheckedAt = existing.LocalVersionCheckedAt;
         }
 
         item.ApplyConfig(updated);
@@ -799,6 +812,9 @@ public sealed partial class MainWindow : Window
                     Repo = candidate.Repo,
                     CurrentVersion = candidate.LocalVersion,
                     LocalSourcePath = string.IsNullOrWhiteSpace(candidate.SourcePath) ? null : candidate.SourcePath,
+                    LocalDetectedVersion = candidate.LocalVersion,
+                    LocalVersionEvidence = candidate.Evidence,
+                    LocalVersionCheckedAt = DateTimeOffset.Now,
                     IncludePrerelease = dialog.IncludePrerelease,
                 };
                 added.Add(ViewModel.AddProject(config));
@@ -988,6 +1004,13 @@ public sealed partial class MainWindow : Window
         var url = ViewModel.SelectedProject?.HtmlUrl;
         if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url, UriKind.Absolute, out var uri))
             _ = Launcher.LaunchUriAsync(uri);
+    }
+
+    private async void OnRescanLocalVersionClick(object sender, RoutedEventArgs e)
+    {
+        var item = ViewModel.SelectedProject;
+        if (item is null) return;
+        await ViewModel.RescanLocalVersionAsync(item);
     }
 
     private static void CopyToClipboard(string text)

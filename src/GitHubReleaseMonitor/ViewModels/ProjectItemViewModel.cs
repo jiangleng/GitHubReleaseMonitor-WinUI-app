@@ -41,6 +41,13 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     [ObservableProperty] private bool _isChecking;
     [ObservableProperty] private UpdateStatus _status = UpdateStatus.Unknown;
 
+    // ── 本机版本检测结果（持久化到 Config） ───────────────────────
+    [ObservableProperty] private string _localDetectedVersion = "";
+    [ObservableProperty] private string _localVersionEvidence = "";
+    [ObservableProperty] private string _localSourcePath = "";
+    [ObservableProperty] private DateTimeOffset? _localVersionCheckedAt;
+    [ObservableProperty] private string? _localVersionNotice;
+
     // ── AI 翻译（运行期状态，不持久化） ─────────────────────────
     [ObservableProperty] private string? _translatedBody;
     [ObservableProperty] private bool _isTranslating;
@@ -61,6 +68,10 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         _includePrerelease = config.IncludePrerelease;
         _latestRelease = config.CachedRelease;
         _lastCheckedAt = config.LastCheckedAt;
+        _localDetectedVersion = config.LocalDetectedVersion ?? "";
+        _localVersionEvidence = config.LocalVersionEvidence ?? "";
+        _localSourcePath = config.LocalSourcePath ?? "";
+        _localVersionCheckedAt = config.LocalVersionCheckedAt;
         RecalculateStatus();
     }
 
@@ -110,6 +121,35 @@ public sealed partial class ProjectItemViewModel : ObservableObject
 
     /// <summary>详情区展示的“当前版本”行。</summary>
     public string CurrentVersionLine => $"当前版本: {CurrentVersionDisplay}";
+
+    /// <summary>详情区展示的“本机版本”行（最近一次本地检测结果）。</summary>
+    public string LocalVersionLine
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(LocalDetectedVersion)) return "本机版本: 未检测";
+            var time = LocalVersionCheckedAt is { } t ? $"（检测于 {t.ToLocalTime():yyyy-MM-dd HH:mm}）" : "";
+            return $"本机版本: {LocalDetectedVersion}{time}";
+        }
+    }
+
+    /// <summary>详情区展示的本地安装位置。</summary>
+    public string LocalSourcePathLine => string.IsNullOrWhiteSpace(LocalSourcePath)
+        ? "本地位置: 未识别"
+        : $"本地位置: {LocalSourcePath}";
+
+    /// <summary>详情区展示的本地版本识别依据。</summary>
+    public string LocalEvidenceLine => string.IsNullOrWhiteSpace(LocalVersionEvidence)
+        ? ""
+        : $"识别依据: {LocalVersionEvidence}";
+
+    public Visibility LocalEvidenceVisibility => string.IsNullOrWhiteSpace(LocalVersionEvidence)
+        ? Visibility.Collapsed
+        : Visibility.Visible;
+
+    public bool HasLocalVersionNotice => !string.IsNullOrWhiteSpace(LocalVersionNotice);
+
+    public Visibility LocalVersionNoticeVisibility => HasLocalVersionNotice ? Visibility.Visible : Visibility.Collapsed;
 
     public string HeaderTitle => LatestRelease is { } r
         ? $"{Name} - {(string.IsNullOrWhiteSpace(r.TagName) ? r.Name : r.TagName)}"
@@ -328,6 +368,11 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         IncludePrerelease = Config.IncludePrerelease;
         LatestRelease = Config.CachedRelease;
         LastCheckedAt = Config.LastCheckedAt;
+        LocalDetectedVersion = Config.LocalDetectedVersion ?? "";
+        LocalVersionEvidence = Config.LocalVersionEvidence ?? "";
+        LocalSourcePath = Config.LocalSourcePath ?? "";
+        LocalVersionCheckedAt = Config.LocalVersionCheckedAt;
+        LocalVersionNotice = null;
         RecalculateStatus();
         RaiseReleaseDependent();
         RaiseStatusProperties();
@@ -393,6 +438,37 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     }
 
     partial void OnIncludePrereleaseChanged(bool value) => Config.IncludePrerelease = value;
+
+    partial void OnLocalDetectedVersionChanged(string value)
+    {
+        Config.LocalDetectedVersion = string.IsNullOrWhiteSpace(value) ? null : value;
+        OnPropertyChanged(nameof(LocalVersionLine));
+    }
+
+    partial void OnLocalVersionEvidenceChanged(string value)
+    {
+        Config.LocalVersionEvidence = string.IsNullOrWhiteSpace(value) ? null : value;
+        OnPropertyChanged(nameof(LocalEvidenceLine));
+        OnPropertyChanged(nameof(LocalEvidenceVisibility));
+    }
+
+    partial void OnLocalSourcePathChanged(string value)
+    {
+        Config.LocalSourcePath = string.IsNullOrWhiteSpace(value) ? null : value;
+        OnPropertyChanged(nameof(LocalSourcePathLine));
+    }
+
+    partial void OnLocalVersionCheckedAtChanged(DateTimeOffset? value)
+    {
+        Config.LocalVersionCheckedAt = value;
+        OnPropertyChanged(nameof(LocalVersionLine));
+    }
+
+    partial void OnLocalVersionNoticeChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasLocalVersionNotice));
+        OnPropertyChanged(nameof(LocalVersionNoticeVisibility));
+    }
 
     partial void OnLatestReleaseChanged(ReleaseSnapshot? value)
     {

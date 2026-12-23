@@ -39,6 +39,9 @@ public sealed class AppSettings
     /// <summary>启动后自动检查全部项目。</summary>
     public bool CheckOnStartup { get; set; } = true;
 
+    /// <summary>检查前同步本机已安装软件的版本（默认开启）。关闭后仍可手动“重新扫描本地版本”。</summary>
+    public bool SyncLocalVersionsOnCheck { get; set; } = true;
+
     /// <summary>后台定时检查间隔（分钟），0 表示关闭；默认 60 分钟（每小时）。</summary>
     public int AutoCheckIntervalMinutes { get; set; } = 60;
 
@@ -95,6 +98,7 @@ public sealed class AppSettings
         SettingsVersion = SettingsVersion,
         CloseWindowAction = NormalizeCloseWindowAction(CloseWindowAction),
         CheckOnStartup = CheckOnStartup,
+        SyncLocalVersionsOnCheck = SyncLocalVersionsOnCheck,
         AutoCheckIntervalMinutes = AutoCheckIntervalMinutes,
         GitHubToken = GitHubToken,
         AcknowledgedUpdates = AcknowledgedUpdates is null

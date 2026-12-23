@@ -14,6 +14,7 @@ public sealed class SettingsDialog : ContentDialog
     private readonly TextBox _tokenBox;
     private readonly NumberBox _intervalBox;
     private readonly ToggleSwitch _startupSwitch;
+    private readonly ToggleSwitch _syncLocalSwitch;
     private readonly ComboBox _closeActionBox;
     private readonly AppSettings _source;
 
@@ -53,6 +54,14 @@ public sealed class SettingsDialog : ContentDialog
             IsOn = current.CheckOnStartup,
         };
 
+        _syncLocalSwitch = new ToggleSwitch
+        {
+            Header = "检查时同步本机已安装版本",
+            OnContent = "开",
+            OffContent = "关",
+            IsOn = current.SyncLocalVersionsOnCheck,
+        };
+
         _closeActionBox = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         _closeActionBox.Items.Add(new ComboBoxItem { Content = "每次关闭时询问", Tag = AppSettings.CloseWindowAsk });
         _closeActionBox.Items.Add(new ComboBoxItem { Content = "最小化到系统托盘", Tag = AppSettings.CloseWindowMinimizeToTray });
@@ -78,6 +87,15 @@ public sealed class SettingsDialog : ContentDialog
 
         panel.Children.Add(Labeled(label: "自动检查间隔（分钟，0 = 关闭自动检查；默认 60 即每小时）", child: _intervalBox));
         panel.Children.Add(_startupSwitch);
+
+        panel.Children.Add(_syncLocalSwitch);
+        panel.Children.Add(new TextBlock
+        {
+            Text = "开启后，每次检查前先识别本机已安装软件的版本；发现本机已升级时自动同步“当前版本”，仅升级不降级。扫描结果缓存 10 分钟，详情页可随时“重新扫描本地版本”。",
+            FontSize = 11,
+            Foreground = HintBrush,
+            TextWrapping = TextWrapping.Wrap,
+        });
 
         panel.Children.Add(Labeled(label: "关闭主窗口（X）时", child: _closeActionBox));
         panel.Children.Add(new TextBlock
@@ -111,6 +129,7 @@ public sealed class SettingsDialog : ContentDialog
         result.GitHubToken = _tokenBox.Text.Trim();
         result.AutoCheckIntervalMinutes = interval;
         result.CheckOnStartup = _startupSwitch.IsOn;
+        result.SyncLocalVersionsOnCheck = _syncLocalSwitch.IsOn;
         result.CloseWindowAction = AppSettings.NormalizeCloseWindowAction(
             (_closeActionBox.SelectedItem as ComboBoxItem)?.Tag as string);
         Result = result;

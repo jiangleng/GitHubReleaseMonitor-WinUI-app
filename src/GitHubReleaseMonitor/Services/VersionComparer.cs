@@ -4,6 +4,7 @@ namespace GitHubReleaseMonitor.Services;
 
 /// <summary>
 /// 语义化版本（SemVer）比较：支持 "v" 前缀、缺省段（v1.2 == v1.2.0）、
+/// 第四段修订号（1.2.3.4 > 1.2.3，1.2.3.0 == 1.2.3）、
 /// 预发布标识（1.0.0-beta.2 &lt; 1.0.0）以及构建元数据（+build 被忽略）。
 /// </summary>
 public static class VersionComparer
@@ -31,6 +32,8 @@ public static class VersionComparer
         core = pa.Value.Minor.CompareTo(pb.Value.Minor);
         if (core != 0) return core;
         core = pa.Value.Patch.CompareTo(pb.Value.Patch);
+        if (core != 0) return core;
+        core = pa.Value.Revision.CompareTo(pb.Value.Revision);
         if (core != 0) return core;
 
         return ComparePrerelease(pa.Value.Pre, pb.Value.Pre);
@@ -64,7 +67,7 @@ public static class VersionComparer
         return a.Length.CompareTo(b.Length);
     }
 
-    private static (int Major, int Minor, int Patch, string[] Pre)? Parse(string? value)
+    private static (int Major, int Minor, int Patch, int Revision, string[] Pre)? Parse(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
 
@@ -89,13 +92,13 @@ public static class VersionComparer
         var parts = text.Split('.', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return null;
 
-        var nums = new int[3];
-        for (var i = 0; i < 3 && i < parts.Length; i++)
+        var nums = new int[4];
+        for (var i = 0; i < 4 && i < parts.Length; i++)
         {
             if (!int.TryParse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture, out nums[i]))
                 return null;
         }
 
-        return (nums[0], nums[1], nums[2], pre);
+        return (nums[0], nums[1], nums[2], nums[3], pre);
     }
 }
