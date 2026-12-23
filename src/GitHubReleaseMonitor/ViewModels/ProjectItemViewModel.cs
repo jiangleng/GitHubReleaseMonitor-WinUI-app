@@ -46,6 +46,11 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     [ObservableProperty] private bool _isTranslating;
     [ObservableProperty] private string? _translationError;
     [ObservableProperty] private bool _showTranslation;
+    // 流式翻译过程中的实时预览与进度（不持久化）
+    [ObservableProperty] private string? _partialTranslation;
+    [ObservableProperty] private int _translationChunksDone;
+    [ObservableProperty] private int _translationChunksTotal;
+    [ObservableProperty] private int _translationReceivedChars;
 
     public ProjectItemViewModel(ProjectConfig config)
     {
@@ -128,8 +133,32 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     {
         get
         {
+            // 流式翻译中：实时显示已收到的译文片段
+            if (IsTranslating && !string.IsNullOrWhiteSpace(PartialTranslation)) return PartialTranslation!;
             if (ShowTranslation && HasTranslation) return TranslatedBody!;
             return HasOriginalBody ? OriginalBodyMarkdown : "暂无更新说明";
+        }
+    }
+
+    public bool HasPartialTranslation => !string.IsNullOrWhiteSpace(PartialTranslation);
+
+    public Visibility PartialTranslationVisibility =>
+        IsTranslating && HasPartialTranslation ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>流式翻译状态文案（显示在更新说明标题下方）。</summary>
+    public string TranslationProgressText
+    {
+        get
+        {
+            if (!IsTranslating) return "";
+            var chunks = TranslationChunksTotal > 1
+                ? (TranslationChunksDone > 0
+                    ? $"已完成 {TranslationChunksDone}/{TranslationChunksTotal} 段"
+                    : $"共 {TranslationChunksTotal} 段并行翻译中")
+                : "";
+            var chars = TranslationReceivedChars > 0 ? $"已接收 {TranslationReceivedChars} 字符" : "";
+            var detail = string.Join("，", new[] { chunks, chars }.Where(s => s.Length > 0));
+            return detail.Length > 0 ? $"正在翻译（实时预览）：{detail}…" : "正在翻译（实时预览）…";
         }
     }
 
@@ -144,7 +173,7 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     public Visibility TranslationErrorVisibility => HasTranslationError ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>是否正在展示 AI 译文（用于显示“由 AI 翻译”提示）。</summary>
-    public bool IsShowingTranslation => ShowTranslation && HasTranslation;
+    public bool IsShowingTranslation => (IsTranslating && HasPartialTranslation) || (ShowTranslation && HasTranslation);
 
     public Visibility AiNoticeVisibility => IsShowingTranslation ? Visibility.Visible : Visibility.Collapsed;
 
@@ -154,18 +183,44 @@ public sealed partial class ProjectItemViewModel : ObservableObject
 
     public string TranslationToggleText => ShowTranslation ? "查看原文" : "查看译文";
 
-    /// <summary>写入译文并切换到译文显示。</summary>
+    /// <summary>开始翻译：清空上一次的流式预览与进度，进入翻译中状态。</summary>
+    public void BeginTranslation()
+    {
+        TranslationError = null;
+        PartialTranslation = null;
+        TranslationChunksDone = 0;
+        TranslationChunksTotal = 0;
+        TranslationReceivedChars = 0;
+        ShowTranslation = true;
+        IsTranslating = true;
+    }
+
+    /// <summary>接收流式翻译快照（约 250ms 一次，UI 线程调用）。</summary>
+    public void UpdateTranslationProgress(string partialText, int completedChunks, int totalChunks, int receivedChars)
+    {
+        if (!IsTranslating) return;
+        TranslationChunksDone = completedChunks;
+        TranslationChunksTotal = totalChunks;
+        TranslationReceivedChars = receivedChars;
+        PartialTranslation = partialText;
+    }
+
+    /// <summary>写入最终译文并切换到译文显示。</summary>
     public void ApplyTranslation(string translated)
     {
+        PartialTranslation = null;
         TranslatedBody = translated;
         TranslationError = null;
         ShowTranslation = true;
+        IsTranslating = false;
     }
 
     /// <summary>记录翻译失败；已有译文时保留旧译文。</summary>
     public void FailTranslation(string error)
     {
         TranslationError = error;
+        PartialTranslation = null;
+        IsTranslating = false;
     }
 
     private void RaiseTranslationProperties()
@@ -180,6 +235,9 @@ public sealed partial class ProjectItemViewModel : ObservableObject
         OnPropertyChanged(nameof(CanTranslate));
         OnPropertyChanged(nameof(TranslateButtonText));
         OnPropertyChanged(nameof(TranslationToggleText));
+        OnPropertyChanged(nameof(HasPartialTranslation));
+        OnPropertyChanged(nameof(PartialTranslationVisibility));
+        OnPropertyChanged(nameof(TranslationProgressText));
         OnPropertyChanged(nameof(BodyMarkdown));
     }
 
@@ -332,9 +390,13 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     partial void OnLatestReleaseChanged(ReleaseSnapshot? value)
     {
         Config.CachedRelease = value;
-        // 更新说明随 Release 变化，旧的译文与错误不再适用
+        // 更新说明随 Release 变化，旧的译文、流式预览与错误不再适用
         TranslatedBody = null;
         TranslationError = null;
+        PartialTranslation = null;
+        TranslationChunksDone = 0;
+        TranslationChunksTotal = 0;
+        TranslationReceivedChars = 0;
         ShowTranslation = false;
         RecalculateStatus();
         RaiseReleaseDependent();
@@ -348,6 +410,21 @@ public sealed partial class ProjectItemViewModel : ObservableObject
     partial void OnTranslationErrorChanged(string? value) => RaiseTranslationProperties();
 
     partial void OnShowTranslationChanged(bool value) => RaiseTranslationProperties();
+
+    partial void OnPartialTranslationChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasPartialTranslation));
+        OnPropertyChanged(nameof(PartialTranslationVisibility));
+        OnPropertyChanged(nameof(BodyMarkdown));
+        OnPropertyChanged(nameof(IsShowingTranslation));
+        OnPropertyChanged(nameof(AiNoticeVisibility));
+    }
+
+    partial void OnTranslationChunksDoneChanged(int value) => OnPropertyChanged(nameof(TranslationProgressText));
+
+    partial void OnTranslationChunksTotalChanged(int value) => OnPropertyChanged(nameof(TranslationProgressText));
+
+    partial void OnTranslationReceivedCharsChanged(int value) => OnPropertyChanged(nameof(TranslationProgressText));
 
     partial void OnLastCheckedAtChanged(DateTimeOffset? value)
     {

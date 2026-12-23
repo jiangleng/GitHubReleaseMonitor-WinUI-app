@@ -171,6 +171,21 @@ public sealed partial class MainWindow : Window
 
     private void OnExitClick(object sender, RoutedEventArgs e) => Close();
 
+    private void OnOpenLogFolderClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var logDir = AppLog.LogDirectory;
+            Directory.CreateDirectory(logDir);
+            Process.Start(new ProcessStartInfo("explorer.exe", logDir) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ViewModel.SetStatus($"无法打开日志目录: {ex.Message}");
+            AppLog.Warn($"打开日志目录失败: {ex.Message}");
+        }
+    }
+
     private async void OnAboutClick(object sender, RoutedEventArgs e)
     {
         var version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
@@ -313,6 +328,7 @@ public sealed partial class MainWindow : Window
 
         ViewModel.ApplySettings(dialog.Result);
         await ViewModel.SaveSettingsAsync();
+        AppLog.Info($"AI 配置已保存: 启用={dialog.Result.AiEnabled}, 模型={dialog.Result.AiModel}, BaseUrl={dialog.Result.AiBaseUrl}, 目标语言={AiTranslationService.ResolveTargetLanguage(dialog.Result)}, Key已配置={!string.IsNullOrWhiteSpace(dialog.Result.AiApiKey)}");
 
         ViewModel.SetStatus(dialog.Result.AiEnabled
             ? $"AI 模型配置已保存：{dialog.Result.AiModel} @ {dialog.Result.AiBaseUrl}"

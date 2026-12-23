@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using CommunityToolkit.Mvvm.ComponentModel;
 using GitHubReleaseMonitor.Models;
 using GitHubReleaseMonitor.Services;
@@ -18,6 +19,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly ProjectStore _projectStore;
     private readonly SettingsStore _settingsStore;
     private readonly AiTranslationService _translator = new();
+    private readonly TranslationCacheStore _translationCache = new();
     private readonly SemaphoreSlim _saveGate = new(1, 1);
 
     public ObservableCollection<ProjectItemViewModel> Projects { get; } = new();
@@ -73,6 +75,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         SelectedProject = Projects.FirstOrDefault();
         RefreshSummary();
+        AppLog.Info($"初始化完成: 项目数={Projects.Count}, AI启用={Settings.AiEnabled}, 目标语言={AiTranslationService.ResolveTargetLanguage(Settings)}, 缓存文件={_translationCache.FilePath}");
 
         if (Projects.Count == 0)
         {
@@ -94,7 +97,10 @@ public sealed partial class MainViewModel : ObservableObject
         AiTranslationService.IsValidEndpoint(Settings.AiBaseUrl) &&
         !string.IsNullOrWhiteSpace(Settings.AiModel);
 
-    /// <summary>使用已配置的 AI 模型翻译指定项目的更新说明（运行时缓存，结果写回 item）。</summary>
+    /// <summary>
+    /// 使用已配置的 AI 模型翻译指定项目的更新说明：
+    /// 先查「项目 + 版本 + 目标语言」本地缓存；未命中时流式并行翻译并实时预览，完成后写回缓存。
+    /// </summary>
     public async Task TranslateAsync(ProjectItemViewModel item)
     {
         if (item.IsTranslating) return;
@@ -104,27 +110,106 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        item.TranslationError = null;
-        item.IsTranslating = true;
+        if (!IsAiConfigured)
+        {
+            SetStatus("尚未配置 AI 模型，请先完成 AI 模型配置");
+            return;
+        }
+
         var model = Settings.AiModel.Trim();
-        SetStatus($"正在使用 {model} 翻译「{item.Name}」的更新说明...");
+        var target = AiTranslationService.ResolveTargetLanguage(Settings);
+        var repo = item.Config.RepoFullName;
+        var tag = item.LatestRelease?.TagName?.Trim() ?? "";
+        var original = item.OriginalBodyMarkdown;
+        AppLog.Info($"AI 翻译请求: {repo}@{tag}, model={model}, target={target}, chars={original.Length}, hasMemoryTranslation={item.HasTranslation}");
+
+        // 尚无内存译文时先查本地缓存；已有译文时点击“重新翻译”直接请求模型
+        if (!item.HasTranslation && tag.Length > 0)
+        {
+            try
+            {
+                var cached = await _translationCache.TryGetAsync(repo, tag, target, original);
+                if (!string.IsNullOrWhiteSpace(cached))
+                {
+                    if (!item.IsTranslating && item.HasOriginalBody &&
+                        string.Equals(item.LatestRelease?.TagName?.Trim(), tag, StringComparison.Ordinal))
+                    {
+                        item.ApplyTranslation(cached);
+                        SetStatus($"已从缓存加载 AI 译文: {item.Name}（{target}）");
+                        AppLog.Info($"AI 翻译缓存命中: {repo}@{tag}, target={target}, chars={cached.Length}");
+                        return;
+                    }
+                }
+                else
+                {
+                    AppLog.Info($"AI 翻译缓存未命中: {repo}@{tag}, target={target}");
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"读取翻译缓存失败: {ex.Message}");
+            }
+        }
+
+        item.BeginTranslation();
+        var stopwatch = Stopwatch.StartNew();
+        SetStatus($"正在使用 {model} 翻译「{item.Name}」的更新说明（流式）...");
 
         try
         {
             var progress = new Progress<string>(message => SetStatus(message));
+            var partial = new Progress<TranslationPartial>(p =>
+                item.UpdateTranslationProgress(p.PartialText, p.CompletedChunks, p.TotalChunks, p.ReceivedChars));
             var translated = await _translator.TranslateAsync(
-                item.OriginalBodyMarkdown, Settings.Clone(), progress, CancellationToken.None);
+                original, Settings.Clone(), progress, partial, CancellationToken.None);
             item.ApplyTranslation(translated);
-            SetStatus($"AI 翻译完成: {item.Name}（模型 {model}）");
+
+            if (tag.Length > 0)
+            {
+                await _translationCache.SetAsync(repo, tag, target, original, translated, model);
+                AppLog.Info($"AI 译文已写入缓存: {repo}@{tag}, target={target}, chars={translated.Length}");
+            }
+
+            SetStatus($"AI 翻译完成: {item.Name}（模型 {model}，耗时 {stopwatch.Elapsed.TotalSeconds:0.0}s）");
+            AppLog.Info($"AI 翻译完成: {repo}@{tag}, elapsed={stopwatch.ElapsedMilliseconds}ms, chars={translated.Length}");
         }
         catch (Exception ex)
         {
             item.FailTranslation(ex.Message);
             SetStatus($"AI 翻译失败: {ex.Message}");
+            AppLog.Warn($"AI 翻译失败: {repo}@{tag}, elapsed={stopwatch.ElapsedMilliseconds}ms, error={ex.Message}");
         }
         finally
         {
-            item.IsTranslating = false;
+            if (item.IsTranslating) item.IsTranslating = false;
+        }
+    }
+
+    /// <summary>尝试为指定项目自动加载「项目 + 版本 + 目标语言」缓存中的译文（后台查缓存，命中后回填到选中项）。</summary>
+    private async Task TryLoadCachedTranslationAsync(ProjectItemViewModel item)
+    {
+        try
+        {
+            if (!Settings.AiEnabled || item.IsTranslating || item.HasTranslation || !item.HasOriginalBody) return;
+            var tag = item.LatestRelease?.TagName?.Trim() ?? "";
+            if (tag.Length == 0) return;
+
+            var target = AiTranslationService.ResolveTargetLanguage(Settings);
+            var original = item.OriginalBodyMarkdown;
+            var repo = item.Config.RepoFullName;
+            var cached = await _translationCache.TryGetAsync(repo, tag, target, original);
+            if (string.IsNullOrWhiteSpace(cached)) return;
+
+            if (!ReferenceEquals(SelectedProject, item) || item.IsTranslating || item.HasTranslation || !item.HasOriginalBody) return;
+            if (!string.Equals(item.LatestRelease?.TagName?.Trim(), tag, StringComparison.Ordinal)) return;
+            if (!Settings.AiEnabled || !string.Equals(AiTranslationService.ResolveTargetLanguage(Settings), target, StringComparison.Ordinal)) return;
+
+            item.ApplyTranslation(cached);
+            AppLog.Info($"AI 译文缓存命中: {repo}@{tag}, target={target}, chars={cached.Length}（自动加载）");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"自动加载翻译缓存失败: {ex.Message}");
         }
     }
 
@@ -298,6 +383,10 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             item.LastCheckedAt = DateTimeOffset.Now;
+
+            // 最新 Release 已更新且该项处于选中状态时，尝试自动加载缓存译文
+            if (ReferenceEquals(SelectedProject, item))
+                _ = TryLoadCachedTranslationAsync(item);
         }
         finally
         {
@@ -370,6 +459,9 @@ public sealed partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(IsEmptyStateVisibility));
         OnPropertyChanged(nameof(CanEditSelected));
         OnPropertyChanged(nameof(CanCheckSelected));
+
+        if (value is not null)
+            _ = TryLoadCachedTranslationAsync(value);
     }
 
     partial void OnIsCheckingAllChanged(bool value)

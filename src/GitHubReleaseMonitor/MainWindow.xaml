@@ -92,6 +92,11 @@
                 </MenuFlyoutItem>
             </MenuBarItem>
             <MenuBarItem Title="帮助">
+                <MenuFlyoutItem Text="打开日志目录" Click="OnOpenLogFolderClick">
+                    <MenuFlyoutItem.Icon>
+                        <FontIcon Glyph="&#xE8B7;" />
+                    </MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="关于" Click="OnAboutClick">
                     <MenuFlyoutItem.Icon>
                         <FontIcon Glyph="&#xE946;" />
@@ -585,6 +590,10 @@
                                 </StackPanel>
                             </Button>
                         </Grid>
+                        <TextBlock
+                            Text="{x:Bind ViewModel.SelectedProject.TranslationProgressText, Mode=OneWay}"
+                            Style="{StaticResource CaptionStyle}"
+                            Visibility="{x:Bind ViewModel.SelectedProject.IsTranslatingVisibility, Mode=OneWay}" />
                         <InfoBar
                             IsOpen="True"
                             IsClosable="False"

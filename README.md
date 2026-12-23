@@ -23,7 +23,7 @@
 | 版本比较判断是否有新版本 | `VersionComparer`：SemVer（v 前缀、预发布标识 `-beta.1`、构建元数据 `+build`、缺省段补齐） |
 | 检查结果本地缓存 | `projects.json`：配置 + ETag + 最近一次 Release 快照（离线也能看上次详情） |
 | 扫描本地软件并导入监控（新增） | 工具栏「扫描本地软件」/ 文件菜单：扫描已安装程序、常见程序目录与自定义目录，识别 GitHub 仓库与本地版本，核对后批量导入并立即检查更新 |
-| AI 翻译更新说明（新增） | 工具栏「AI 模型」/ 菜单「AI」配置任意 OpenAI 兼容 Chat Completions 接口的 Base URL、API Key、模型与目标语言（含预设与连接测试）；模型名称旁「获取模型列表」调用 `GET {Base URL}/models` 检测可用模型并下拉选择；详情页更新说明区域可一键「AI 翻译」，支持原文/译文切换、长文分段翻译与错误提示，译文按项目缓存在内存中（不写盘） |
+| AI 翻译更新说明（新增） | 工具栏「AI 模型」/ 菜单「AI」配置任意 OpenAI 兼容 Chat Completions 接口的 Base URL、API Key、模型与目标语言（含预设与连接测试）；模型名称旁「获取模型列表」调用 `GET {Base URL}/models` 检测可用模型并下拉选择；详情页更新说明区域可一键「AI 翻译」，支持原文/译文切换、长文分段并行翻译、SSE 流式实时预览与分段进度；译文按「项目 + 版本 + 目标语言」缓存到本地 `translation-cache.json`，并在更新说明过长时分段失败给出错误提示 |
 
 ## 技术栈
 
@@ -48,7 +48,9 @@ src/GitHubReleaseMonitor/
 │  └─ AppSettings.cs             # Token / 自动检查间隔 / 启动检查 / AI 翻译配置
 ├─ Services/
 │  ├─ GitHubService.cs           # GitHub Releases API + 仓库搜索 API、错误映射、owner/repo 解析
-│  ├─ AiTranslationService.cs    # OpenAI 兼容 Chat Completions 翻译、长文分段、连接测试、错误映射
+│  ├─ AiTranslationService.cs    # OpenAI 兼容 Chat Completions 翻译：SSE 流式、长文分段并行（最多 3 并发）、连接测试、错误映射
+│  ├─ TranslationCacheStore.cs   # AI 译文本地缓存（项目 + 版本 + 目标语言 + 原文哈希）
+│  ├─ AppLog.cs                  # 本地调试日志（logs\app-yyyyMMdd.log，滚动清理 30 天）
 │  ├─ LocalSoftwareScanner.cs    # 本地软件扫描：注册表/目录/Git/Electron/包信息/README + GitHub 搜索匹配
 │  ├─ AssetDownloader.cs         # Release 附件下载：进度、取消、.part 临时文件原子替换、重定向/错误映射
 │  ├─ VersionComparer.cs         # SemVer 解析与比较
@@ -154,10 +156,13 @@ MainWindow（事件/快捷键/定时器/对话框/剪贴板）
 ### 12. AI 翻译更新说明
 
 - **配置入口**：工具栏「AI 模型」或菜单「AI → AI 模型配置...」。`AppSettings` 新增 `AiEnabled`、`AiBaseUrl`、`AiApiKey`、`AiModel`、`AiTargetLanguage`（默认 `https://api.openai.com/v1`、空 Key、简体中文）。`AiSettingsDialog` 提供预设（OpenAI / DeepSeek / 通义千问 / 智谱 GLM / Moonshot Kimi / 硅基流动 / Ollama / 自定义）自动填充 Base URL 与示例模型，支持「测试连接」（发送一条极短请求验证地址/Key/模型）。「设置」对话框保存时会克隆最新 `AppSettings`，不会覆盖 AI 配置。
-- **接口**：`AiTranslationService` 直接 POST `{BaseUrl}/chat/completions`（Base URL 已以 `/chat/completions` 结尾则不重复拼接），请求体 `{model, messages, temperature: 0.2, stream: false}`，可带 `Authorization: Bearer <Key>`（Ollama 等本地服务可留空）；解析 `choices[0].message.content` 并去掉外层代码围栏。
+- **接口**：`AiTranslationService` 直接 POST `{BaseUrl}/chat/completions`（Base URL 已以 `/chat/completions` 结尾则不重复拼接），请求体 `{model, messages, temperature: 0.2, stream: true}`，可带 `Authorization: Bearer <Key>`（Ollama 等本地服务可留空）；优先按 SSE 逐块解析 `choices[0].delta.content` 并实时回调（忽略 `reasoning_content` 仅计字符），若服务端忽略 `stream` 返回普通 JSON 则自动回退解析 `choices[0].message.content`，最终去掉外层代码围栏。
 - **检测可用模型**：`AiSettingsDialog` 中模型名称旁「获取模型列表」调用 `AiTranslationService.FetchModelsAsync` → `GET {BaseUrl}/models`（支持 `data[].id`、`models[].id` 与纯字符串数组），去重后以下拉列表展示，选中即填入模型名称；接口未实现 `/models`、返回空列表或鉴权失败时给出中文错误；选择预设后清空旧列表，模型名称仍可手动输入。
-- **翻译流程**：`ProjectItemViewModel` 缓存 `TranslatedBody` / `ShowTranslation`（运行期状态，不落盘、不写配置）；详情页「AI 翻译」按钮调用 `MainViewModel.TranslateAsync`：未配置时先弹出配置对话框；`BodyMarkdown` 按显示开关返回原文或译文；重新检查到新的 Release 时自动清空旧译文。翻译期间按钮禁用并显示进度圈，失败时保留旧译文并在更新说明上方显示错误 `InfoBar`。
-- **长文与限额**：更新说明超过 7000 字符按行切分逐段翻译并回报进度，总长度超过 42000 字符直接拒绝并提示；HTTP 错误、超时（120 秒）、非 JSON 响应与空结果均转成中文错误信息。
+- **翻译流程**：`ProjectItemViewModel` 缓存 `TranslatedBody` / `ShowTranslation`（运行期状态）以及流式预览 `PartialTranslation`、分段进度；详情页「AI 翻译」按钮调用 `MainViewModel.TranslateAsync`：未配置时先弹出配置对话框；`BodyMarkdown` 优先级为「流式预览（翻译中）」>「译文（切换开关打开且已有译文）」>「原文」；重新检查到新的 Release 时自动清空旧译文、流式预览与进度。翻译期间按钮禁用并显示进度圈与 `TranslationProgressText`（如“已完成 1/4 段，已接收 1234 字符”），失败时保留旧译文并在更新说明上方显示错误 `InfoBar`。
+- **流式与并行**：更新说明超过 7000 字符按行切分（每段最长 7000 字符、总长度上限 42000 字符，超限直接拒绝并提示），最多 3 个分段并行请求（SemaphoreSlim 限流）；每段独立 120 秒请求超时与 300 秒流式总超时；`delta` 内容按分段顺序实时拼成预览，约每 250ms 推送一次到 UI；任一分段失败会取消其它未完成分段，抛出首个中文错误（HTTP 状态/服务端错误消息映射、超时、网络错误、空内容等）。
+- **本地缓存**：`TranslationCacheStore` 以「仓库全名(小写) + Release Tag + 目标语言」为键，同时保存原文 SHA-256 校验；缓存文件为 `%LocalAppData%\GitHubReleaseMonitor\translation-cache.json`（最多 500 条，超限淘汰最旧，原子替换写入，损坏时改名 `.broken.<时间>` 忽略）。切换到已缓存项目、检查到新 Release 或点击「AI 翻译」时先查缓存，命中直接显示且不发起网络请求（已有内存译文时点击「重新翻译」跳过缓存）；原文内容或目标语言变化时缓存自动失效。
+- **调试日志**：`AppLog` 写入 `%LocalAppData%\GitHubReleaseMonitor\logs\app-yyyyMMdd.log`，记录应用启动、AI 配置保存（不含 Key）、翻译开始/结束、每分段开始、首字 TTFT、分段完成（tokens、耗时、finish、是否 SSE）、失败与缓存命中/写入等；菜单「帮助 → 打开日志目录」可直接打开；日志严禁写入 API Key。
+- **缓存与显示提示**：`AiTranslationService.ResolveTargetLanguage` 在目标语言为空时默认「简体中文」；译文仅在成功完成后写入缓存，失败不污染缓存。
 - **安全提示**：API Key 以明文保存在 `%LocalAppData%\GitHubReleaseMonitor\settings.json`，请勿在共享机器上保存高权限密钥；请求通过系统代理发出，翻译内容会发送给所配置的 AI 服务商。
 
 ## 构建与运行
@@ -196,7 +201,7 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 - **列表拖拽排序 / 分栏宽度拖拽**：可加 `GridSplitter`（CommunityToolkit Labs）与拖拽排序。
 - **私有仓库**：已支持 Token；如需 GitHub Enterprise，可把 API 基地址做成设置项。私有仓库附件的 `browser_download_url` 下载可能因鉴权失败，此时请使用「打开Release发布页面」在浏览器中下载。
 - **下载续传 / 校验和**：当前下载不支持断点续传，也不校验 SHA256/签名；大文件下载中断后需重新开始。
-- **AI 配置存储**：API Key 为明文保存在本机 `settings.json`；译文只保存在内存中，切换项目或重启后需重新翻译。
+- **AI 配置存储**：API Key 为明文保存在本机 `settings.json`；译文缓存以明文保存在 `translation-cache.json`（含 500 条上限与原文哈希校验），清理该文件即可重置缓存；运行日志位于 `logs\` 目录。
 
 ## 验证记录
 
@@ -205,3 +210,4 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 - 本轮新增（Pre-release 开关 + 附件下载）构建通过（0 错误 0 警告），启动后进程响应正常；下载/取消/打开位置与预发布显示需在真机上手动冒烟（下载真实附件、勾选 IncludePrerelease 检查一个含预发布的项目）。
 - 本轮新增（AI 模型配置与更新说明翻译）：构建通过（0 错误 0 警告）；使用本地 mock 的 OpenAI 兼容端点对 `AiTranslationService` 做了成功翻译、HTTP 错误、连接失败与长文分段验证；对 `FetchModelsAsync` 验证了 `GET /v1/models` 解析（`data[].id` 去重、纯数组 + `id/name`、已带 `/chat/completions` 的 Base URL 归并、401、空列表、连接失败）；启动应用确认进程存活。真实服务商（OpenAI / DeepSeek 等）的翻译效果与「AI 模型」对话框交互需填入实际 Key 后手动冒烟。
 - 说明：界面随后因宿主桌面锁定未能继续截图验证「发现新版本」详情页；其绑定均已由 XAML 编译器（x:Bind 强类型生成 + 空值保护）与数据落盘验证。
+- 本轮新增（AI 翻译流式输出 + 分段并行 + 本地缓存 + 调试日志）：构建通过（0 错误 0 警告）；本地 mock OpenAI 兼容端点验证通过——3 分段并行请求（服务端观测 `max_active=3`，总耗时约 0.9s 明显低于串行下限）、SSE 增量预览与进度回调、分段结果按原顺序拼接、`stream:false`/普通 JSON 回退、单分段 HTTP 500 使整体失败并给出中文错误；翻译缓存验证项目大小写不敏感命中、语言/版本/项目/原文变化均失效、重新加载落盘缓存命中、缓存 JSON 不含 Key；日志验证包含开始/TTFT/分段完成/整体完成且不含 Key。用本机实际配置（magpie 网关 `http://127.0.0.1:3425/v1`）对短更新说明实测：首字 TTFT 约 1.84s、总耗时 2.1s、流式 partial 与最终译文正常；应用启动后写入日志并生成 `logs/app-20261223.log`。教程/UI 的「打开日志目录」菜单与进度文案已由 XAML 编译与启动冒烟验证，交互点击仍需手动确认。

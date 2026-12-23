@@ -9,4 +9,6 @@ public static class AppPaths
 
     public static string ProjectsFile => Path.Combine(DataDirectory, "projects.json");
     public static string SettingsFile => Path.Combine(DataDirectory, "settings.json");
+    public static string TranslationCacheFile => Path.Combine(DataDirectory, "translation-cache.json");
+    public static string LogsDirectory => Path.Combine(DataDirectory, "logs");
 }
