@@ -239,6 +239,23 @@ dotnet publish src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj -c Release -
 powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
 ```
 
+### GitHub Actions 自动发布
+
+仓库内置 `.github/workflows/release.yml`：在 Windows runner 上使用 .NET 8 还原、执行 `scripts\release.ps1`，上传 `GitHubReleaseMonitor-v<版本>-win-x64.zip` 与 `.sha256` 到工作流产物，并创建 GitHub Release（自动生成发布说明）。
+
+```powershell
+# 方式一：推送版本标签自动触发（推荐）
+git tag v1.0.0
+git push origin v1.0.0
+
+# 方式二：在 GitHub 仓库 Actions → Release → Run workflow 手动输入版本号
+```
+
+- 标签格式：`v<主版本>.<次版本>.<修订版本>`，例如 `v1.0.0`；带 `-beta.1` 等后缀会自动标记为 Pre-release。
+- 脚本会自动去除 `v` 前缀，并把 `-Version` 传给 `dotnet publish` 写入程序集版本；发布目录为 `artifacts\publish\win-x64`（已加入 `.gitignore`）。
+- Workflow 需要 `contents: write` 权限（已配置），使用仓库自带的 `GITHUB_TOKEN` 创建 Release；无需额外 Secret。
+- 建议发布前在本地执行一次 `scripts\release.ps1` 验证，并确保 `src\GitHubReleaseMonitor\GitHubReleaseMonitor.csproj` 的 `<Version>` 与标签保持一致（可选，仅影响默认版本号）。
+
 也可用 Visual Studio 2022（17.8+，安装「Windows 应用开发」工作负载）直接打开 `GitHubReleaseMonitor.sln`。
 
 > 说明：项目以 `WindowsPackageType=None` 非打包方式运行，首次启动不需要 MSIX 注册；若目标机器缺少 Windows App Runtime，因为已设置 `WindowsAppSDKSelfContained=true`，也可直接运行。
@@ -294,3 +311,4 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
   - UI Automation 实测：工具栏通知按钮名称随未读数变为 `通知 (5)` / `通知 (4)` / `通知`；通知中心标题「通知中心」、说明「共 5 条通知，其中未读 5 条…」、5 行通知与 5 个「查看项目」、按钮「全部标为已读 / 清空记录 / 关闭」；点击「查看项目」后日志记录 `通知已标为已读: 发现新版本：CC Switch v4.0.60, 未读=4` 与 `从通知中心查看项目: projectId=...`；点击「全部标为已读」后日志 `全部通知标为已读: 数量=4`，`notifications.json` 未读 0；`通知` 按钮在无未读时不再显示数字。
   - mock GitHub API 集成测试（3 个本地测试项目，约 2MB 填充的安装包文件 + 慢速流 + sha256 digest，已清理）：`GitHubApiBaseUrl` 指向本地服务，开启自动下载推荐附件与下载后自动打开、最大并发 2；日志显示 3 条 `UpdateAvailable` 通知写入，`自动下载推荐附件: 项目数=3, 并发上限=2`；服务端实测 `test_app1` 与 `test_app2` 同时开始下载、`test_app3` 在二者完成后才开始（排队确认），3 个 `.exe` 均通过 SHA-256 校验并写入 `DownloadCompleted` 通知、自动启动标记程序（`marker.txt` 3 条记录），`notifications.json` 含 3 条 UpdateAvailable + 3 条 DownloadCompleted + 1 条先前的 CheckFailed；mock 返回错误格式时也正确生成检查失败通知。
   - 说明：托盘气泡与通知中心的视觉布局经 UIA/日志验证，真实鼠标点击与系统提示音需桌面目视确认；测试后临时 mock 服务、测试下载文件与测试数据均已清理，真实用户配置已恢复。
+- 本轮新增（GitHub Actions 发布流程）：本地执行 `scripts\release.ps1 -Version v1.0.0` 验证通过（自动去除 `v` 前缀、生成约 82MB 自包含 zip 与 SHA-256 校验文件，zip 根目录包含 `GitHubReleaseMonitor.exe`，哈希匹配）；`.github/workflows/release.yml` 已通过 YAML 解析检查。标签 `v1.0.0` 触发的云端构建、Release 创建与资产上传需在推送到 GitHub 后首次验证。

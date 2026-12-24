@@ -5,3 +5,4 @@ obj/
 *.suo
 shot*.png
 _shot.ps1
+artifacts/
