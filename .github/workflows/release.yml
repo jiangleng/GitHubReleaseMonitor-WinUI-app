@@ -53,8 +53,8 @@ jobs:
         with:
           name: GitHubReleaseMonitor-${{ steps.version.outputs.version }}-win-x64
           path: |
-            artifacts/GitHubReleaseMonitor-${{ steps.version.outputs.version }}-win-x64.zip
-            artifacts/GitHubReleaseMonitor-${{ steps.version.outputs.version }}-win-x64.zip.sha256
+            artifacts/GitHubReleaseMonitor-v${{ steps.version.outputs.version }}-win-x64.zip
+            artifacts/GitHubReleaseMonitor-v${{ steps.version.outputs.version }}-win-x64.zip.sha256
           if-no-files-found: error
 
       - name: Create GitHub Release
