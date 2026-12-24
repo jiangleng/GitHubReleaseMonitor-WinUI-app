@@ -57,13 +57,52 @@ jobs:
             artifacts/GitHubReleaseMonitor-v${{ steps.version.outputs.version }}-win-x64.zip.sha256
           if-no-files-found: error
 
+      - name: Prepare release notes
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $changelogPath = "CHANGELOG.md"
+          if (-not (Test-Path $changelogPath)) { throw "Missing CHANGELOG.md" }
+          $changelog = Get-Content $changelogPath -Raw -Encoding UTF8
+          $pattern = "(?ms)^##\s+\[v?$([regex]::Escape($ver))\][^\r\n]*.*?(?=^##\s|^\[[^\]]+\]:|\z)"
+          $m = [regex]::Match($changelog, $pattern)
+          if ($m.Success) {
+            $section = $m.Value.Trim()
+          } else {
+            Write-Warning "No CHANGELOG.md section found for $ver; falling back to minimal notes."
+            $section = "## v$ver`n`n本版本尚未在 CHANGELOG.md 中找到对应章节，请查看提交记录。"
+          }
+          $ownerRepo = "${{ github.repository }}"
+          $zipName = "GitHubReleaseMonitor-v$ver-win-x64.zip"
+          $footer = @(
+            ''
+            '---'
+            ''
+            '### 下载'
+            "- **绿色版（Windows x64，自包含）**：``$zipName`` —— 解压后运行 ``GitHubReleaseMonitor.exe``"
+            "- **校验值**：``$zipName.sha256``；可执行 ``certutil -hashfile $zipName SHA256`` 或 ``Get-FileHash $zipName -Algorithm SHA256`` 对比"
+            '- **运行要求**：Windows 10 1809+ / Windows 11 x64；已自包含 .NET 8 与 Windows App SDK，无需额外安装运行时'
+            ''
+            '### 安装与使用'
+            '1. 解压 zip 到任意目录，运行 `GitHubReleaseMonitor.exe`'
+            '2. 启动后点击「添加项目」（Ctrl+N）或「扫描本地软件」导入要监控的 GitHub 仓库'
+            '3. 工具栏「立即检查更新」（F5）检查更新；「设置」中可配置 GitHub Token、自动检查间隔、AI 翻译、下载与通知等'
+            "4. 完整使用说明与配置项见 [README.md](https://github.com/$ownerRepo/blob/main/README.md)"
+            ''
+            '> 说明：程序未进行代码签名，首次运行可能触发 SmartScreen 提示（选择「更多信息 → 仍要运行」）。'
+            '> 数据保存位置：`%LocalAppData%\GitHubReleaseMonitor\`（`projects.json`、`settings.json`、`notifications.json`、`translation-cache.json`、`logs\`）。'
+          ) -join "`n"
+          $notes = $section + "`n" + $footer
+          $notes | Out-File -FilePath release-notes.md -Encoding utf8
+          Get-Content release-notes.md -Encoding UTF8
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: GitHub Release Monitor v${{ steps.version.outputs.version }}
-          generate_release_notes: true
+          body_path: release-notes.md
           prerelease: ${{ contains(steps.version.outputs.version, '-') }}
           fail_on_unmatched_files: true
           files: |

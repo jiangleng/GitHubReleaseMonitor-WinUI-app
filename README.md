@@ -241,7 +241,7 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0
 
 ### GitHub Actions 自动发布
 
-仓库内置 `.github/workflows/release.yml`：在 Windows runner 上使用 .NET 8 还原、执行 `scripts\release.ps1`，上传 `GitHubReleaseMonitor-v<版本>-win-x64.zip` 与 `.sha256` 到工作流产物，并创建 GitHub Release（自动生成发布说明）。
+仓库内置 `.github/workflows/release.yml`：在 Windows runner 上使用 .NET 8 还原、执行 `scripts\release.ps1`，上传 `GitHubReleaseMonitor-v<版本>-win-x64.zip` 与 `.sha256` 到工作流产物，并创建 GitHub Release。**发布说明（Release Notes）从仓库根目录 `CHANGELOG.md` 提取当前版本对应章节**（若找不到该版本章节则给出提示并回退为最小说明），再附加下载/校验/安装使用说明（`body_path: release-notes.md`）。发版前请在 `CHANGELOG.md` 顶部补充 `## [x.y.z] - YYYY-MM-DD` 一节。
 
 ```powershell
 # 方式一：推送版本标签自动触发（推荐）

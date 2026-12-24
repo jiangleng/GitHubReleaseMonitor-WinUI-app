@@ -6,3 +6,4 @@ obj/
 shot*.png
 _shot.ps1
 artifacts/
+release-notes.md
